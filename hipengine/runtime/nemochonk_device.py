@@ -179,14 +179,15 @@ def _run_mxfp4_dedup_small(
         expert_hidden,
         clamp_scale,
     )
-    glue.mxfp4_dedup_accum(
+    glue.mxfp4_grouped_accum(
         ws["pair_hidden"],
         bank_w2,
         bank_s2,
         ws["router_ids"],
         ws["router_weights"],
         ws["pair_accum"],
-        pairs,
+        tokens,
+        top_k,
         expert_hidden,
         latent,
     )
@@ -1530,9 +1531,9 @@ class NemochonkDeviceWeights:
                 self._reader.copy_to_device(
                     scale_info, scale_ptr, expert * scale_bytes, self.runtime
                 )
-        # W1 and W2 are consumed by strip-major panel/decode/exact kernels;
-        # repack each bank once at load so every K strip is read as one
-        # coalesced 16B block per output row.  Peak extra memory is one
+        # The kernels read both matrices in strips of 32 columns: w1 as 16
+        # bytes for each row, w2 column by column so that they can skip the
+        # columns of zeros.  Repack each bank once.  Peak extra memory is one
         # projection's bank; the row-major allocation is released immediately
         # after the repack.
         from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
@@ -1545,13 +1546,14 @@ class NemochonkDeviceWeights:
     def _repack_expert_bank(
         self, glue: Any, key: str, count: int, rows: int, cols: int, *, mapped: bool = False
     ) -> None:
-        """Replace the uploaded row-major bank ``key`` (``cols`` bytes a row) with its strip-major form."""
+        """Replace the uploaded row-major bank ``key`` (``cols`` bytes a row) with the form the kernels read."""
         weight_ptr, scale_ptr = self.ptrs[key], self.ptrs[f"{key}_scale"]
         weight_bytes, scale_bytes = count * rows * cols, count * rows * (cols // 16)
         allocate = self.residency.mapped if mapped else self.allocator.alloc
         packed_weight = allocate(weight_bytes)
         packed_scale = allocate(scale_bytes)
-        glue.repack_mxfp4_weights(weight_ptr, scale_ptr, packed_weight, packed_scale, count, rows, cols * 2)
+        glue.repack_mxfp4_weights(weight_ptr, scale_ptr, packed_weight, packed_scale, count, rows, cols * 2,
+                                  by_column=key.endswith("expert_w2"))
         self.runtime.stream_synchronize(0)
         self.allocator.free(weight_ptr)
         self.allocator.free(scale_ptr)

@@ -14,7 +14,7 @@ import numpy as np
 
 from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.host_x86.mxfp4_experts import (
-    MAIL_TOKENS, HostExperts, flip_down, mail_bytes, supports_experts,
+    MAIL_TOKENS, HostExperts, mail_bytes, supports_experts,
 )
 
 # Experts one promotion can hold at once (NEMO_POOL_PAIRS in nemochonk.hip).
@@ -307,7 +307,6 @@ class ExpertResidency:
         # Copy stream with its launcher, and two events per part: copied, read.
         self._stage_link: tuple[Any, list[int], list[int]] | None = None
         self._staged: _StagedPrompt | None = None
-        # While set, second matrices in host memory lie in the CPU's column layout.
         self.cpu: _CpuExperts | None = None
         # CPU time of an expert of a prompt and of each of its rows, in copies of an expert over the link.
         self.costs = (math.inf, math.inf)
@@ -455,9 +454,6 @@ class ExpertResidency:
         weights.allocator.free(table)
         blocks = self._all_blocks or sorted(self.cold)
         self._cpu_copies = weights.allocator.alloc(len(blocks) * 2 * PROMOTE_MOST * 4)
-        self._shape = self.experts, latent, hidden
-        for _, source in self.caches.values():
-            self._flip(source, pack=True)
         self.cpu = _CpuExperts(self, blocks, spec, activation)
         link, cpu = self._measure_link(NemochonkGlue(weights.target_arch, runtime=self.runtime)), self._measure_cpu()
         self.costs = split_costs(link, cpu)
@@ -478,8 +474,7 @@ class ExpertResidency:
         for _ in range(4):
             start = time.perf_counter()
             for _ in range(STAGE_PARTS):
-                link.copy_experts(device, device + 4 * batch, source, self.pool[0], self.slots, batch, self.vectors,
-                                  columns=True)
+                link.copy_experts(device, device + 4 * batch, source, self.pool[0], self.slots, batch, self.vectors)
             self.runtime.stream_synchronize(link.stream)
             best = min(best, (time.perf_counter() - start) * 1e6 / (STAGE_PARTS * batch))
         return best
@@ -488,9 +483,6 @@ class ExpertResidency:
         source = next(iter(self.caches.values()))[1]
         return self.cpu.measure(tuple(self._host_of[part] for part in source), self.experts)
 
-    def _flip(self, bank: tuple[int, ...], *, pack: bool) -> None:
-        flip_down(self._host_of[bank[2]], *self._shape, pack=pack)
-
     def _invalidate(self) -> None:
         """Stop using the pool. Kernels read the banks in host memory again."""
         self._pool_valid = False
@@ -498,8 +490,6 @@ class ExpertResidency:
             self.runtime.device_synchronize()
             self.cpu.close()
             self.cpu = None
-            for _, source in self.caches.values():
-                self._flip(source, pack=False)
         self.caches.clear()
 
     def share(self, block: int, ws, tokens: int, glue) -> _CpuShare | None:
@@ -535,7 +525,7 @@ class ExpertResidency:
             runtime.event_record(chosen, glue.stream)
             runtime.stream_wait_event(link.stream, chosen)
             link.copy_experts(copies, copies + PROMOTE_MOST * 4, source, self.pool[0], self.slots,
-                              PROMOTE_MOST, self.vectors, columns=True)
+                              PROMOTE_MOST, self.vectors)
             runtime.event_record(landed, link.stream)
         except BaseException:
             self._invalidate()
@@ -711,7 +701,7 @@ class ExpertResidency:
             source, table = plan.parts[part]
             row = table + self.experts * 4
             link.copy_experts(row, row + self._stage_batch * 4, source, self.pool[0],
-                              self.slots, self._stage_batch, self.vectors, columns=self.cpu is not None)
+                              self.slots, self._stage_batch, self.vectors)
             self.runtime.event_record(copied[turn], link.stream)
 
     def finish_batch(self) -> None:
@@ -742,7 +732,7 @@ class ExpertResidency:
         # copy or reuse potentially partial metadata.
         try:
             glue.promote_experts(ids, self.state, source, self.pool[0], self.keys, self.slots,
-                                 pairs, self.vectors, base, columns=self.cpu is not None)
+                                 pairs, self.vectors, base)
         except BaseException:
             self._invalidate()
             raise
@@ -862,10 +852,7 @@ class ExpertResidency:
         if self._pool_valid and self.pool and self.slots:
             base = self._next_cache_base
             self._next_cache_base += self.experts
-            bank = tuple(device for _host, device in placed)
-            if self.cpu is not None:
-                self._flip(bank, pack=True)
-            self.caches[block] = base, bank
+            self.caches[block] = base, tuple(device for _host, device in placed)
         failures = []
         for source in sources:
             try:

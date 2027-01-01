@@ -30,11 +30,12 @@ using Clock = std::chrono::steady_clock;
 constexpr int kStrip = 32;      // columns that share a scale
 constexpr int kPart = 128;      // rows of the second matrix in one piece
 constexpr int kMaxTokens = 8;
-constexpr int kColumnBytes = kPart / 2;
+constexpr int kTile = 256;      // rows of it that lie together
 
 // First matrix:  [strip][row][16 bytes], low nibble first.
-// Second matrix: [strip][part][column][64 bytes]. Row 64 m + 8 j + i of a part
-// is nibble j of 32-bit word i of half m, so one shift decodes eight rows.
+// Second matrix: [strip][tile of 256 rows][column][128 bytes], row r of a tile in
+// nibble r. A last tile of 128 rows has columns of 64 bytes.
+// The scales of both are [strip][row].
 struct Geometry {
   int latent, hidden;
   int64_t up_bytes() const { return int64_t(latent) * hidden / 2; }
@@ -156,17 +157,50 @@ void up_rows(const uint8_t* w, const uint8_t* scale, const Geometry& g, const Up
   }
 }
 
+// Byte 8 j + i from byte 8 i + j, for 64 bytes.
+INLINE void turn_bytes(const uint8_t* from, uint8_t* to) {
+  const __m256i pairs = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15));
+  const __m256i x = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(from)), pairs);
+  const __m256i y = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(from + 32)), pairs);
+  const __m256i a = _mm256_permute2x128_si256(x, y, 0x20), b = _mm256_permute2x128_si256(x, y, 0x31);
+  const __m256i join = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+  _mm256_store_si256(reinterpret_cast<__m256i*>(to), _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi16(a, b), join));
+  _mm256_store_si256(reinterpret_cast<__m256i*>(to + 32), _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi16(a, b), join));
+}
+
+// Value i of vector j becomes value j of vector i.
+INLINE void turn_floats(__m256 (&v)[8]) {
+  __m256 a[8], b[8];
+  for (int k = 0; k < 8; k += 2) {
+    a[k] = _mm256_unpacklo_ps(v[k], v[k + 1]);
+    a[k + 1] = _mm256_unpackhi_ps(v[k], v[k + 1]);
+  }
+  for (int k = 0; k < 8; k += 4)
+    for (int h = 0; h < 2; ++h) {
+      b[k + 2 * h] = _mm256_shuffle_ps(a[k + h], a[k + h + 2], 0x44);
+      b[k + 2 * h + 1] = _mm256_shuffle_ps(a[k + h], a[k + h + 2], 0xee);
+    }
+  for (int k = 0; k < 4; ++k) {
+    v[k] = _mm256_permute2f128_ps(b[k], b[k + 4], 0x20);
+    v[k + 4] = _mm256_permute2f128_ps(b[k], b[k + 4], 0x31);
+  }
+}
+
 // One part of 128 rows of the second matrix for one token, times the routing weight.
+// Vector 8 m + j holds rows 64 m + 8 i + j of the part: nibble j of eight 32-bit words.
 void down_part(const uint8_t* w, const uint8_t* scale, const Geometry& g, const uint16_t* x,
                     const uint32_t* used, float weight, float* out, int part) {
-  const int strips = g.hidden / kStrip, parts = g.latent / kPart;
+  const int strips = g.hidden / kStrip, tile = part * kPart / kTile * kTile;
+  const int column_bytes = std::min(kTile, g.latent - tile) / 2;
   alignas(32) float chain[4][kPart / 8][8];
   std::memset(chain, 0, sizeof(chain));
+  w += tile * kStrip / 2 + (part * kPart - tile) / 2;
+  scale += part * kPart;
   auto fetch = [&](int s) {
-    const uint8_t* codes = w + (int64_t(s) * parts + part) * kStrip * kColumnBytes;
+    const uint8_t* codes = w + int64_t(s) * g.latent * kStrip / 2;
     for (uint32_t left = used[s]; left; left &= left - 1)
-      _mm_prefetch(reinterpret_cast<const char*>(codes + __builtin_ctz(left) * kColumnBytes), _MM_HINT_T0);
-    const char* e = reinterpret_cast<const char*>(scale + int64_t(s) * g.latent + part * kPart);
+      _mm_prefetch(reinterpret_cast<const char*>(codes + __builtin_ctz(left) * column_bytes), _MM_HINT_T0);
+    const char* e = reinterpret_cast<const char*>(scale + int64_t(s) * g.latent);
     _mm_prefetch(e, _MM_HINT_T0);
     _mm_prefetch(e + 64, _MM_HINT_T0);
   };
@@ -175,8 +209,9 @@ void down_part(const uint8_t* w, const uint8_t* scale, const Geometry& g, const 
   for (int s = 0; s < strips; ++s) {
     if (s + kAhead < strips) fetch(s + kAhead);
     if (!used[s]) continue;
-    const uint8_t* codes = w + (int64_t(s) * parts + part) * kStrip * kColumnBytes;
-    const uint8_t* e = scale + int64_t(s) * g.latent + part * kPart;
+    const uint8_t* codes = w + int64_t(s) * g.latent * kStrip / 2;
+    alignas(32) uint8_t e[kPart];
+    for (int m = 0; m < 2; ++m) turn_bytes(scale + int64_t(s) * g.latent + m * 64, e + m * 64);
     for (int c = 0; c < 4; ++c) {
       const uint32_t mine = used[s] >> (c * 8) & 255;
       if (!mine) continue;  // adds exactly zero
@@ -188,7 +223,7 @@ void down_part(const uint8_t* w, const uint8_t* scale, const Geometry& g, const 
           const int col = c * 8 + __builtin_ctz(left);
           const __m256 v = _mm256_set1_ps(widen(x[s * kStrip + col]));
           const Codes column = decode(
-              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + col * kColumnBytes + m * 32)));
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + col * column_bytes + m * 32)));
 #pragma GCC unroll 8
           for (int j = 0; j < 8; ++j) sum[j] = _mm256_fmadd_ps(column.v[j], v, sum[j]);
         }
@@ -201,11 +236,16 @@ void down_part(const uint8_t* w, const uint8_t* scale, const Geometry& g, const 
     }
   }
   const __m256 p = _mm256_set1_ps(weight);
-  for (int i = 0; i < kPart / 8; ++i) {
-    const __m256 t = _mm256_add_ps(_mm256_add_ps(_mm256_load_ps(chain[0][i]), _mm256_load_ps(chain[1][i])),
-                                   _mm256_add_ps(_mm256_load_ps(chain[2][i]), _mm256_load_ps(chain[3][i])));
-    const __m256 r = _mm256_castsi256_ps(_mm256_slli_epi32(round_bf16(t), 16));
-    _mm256_storeu_ps(out + part * kPart + i * 8, _mm256_mul_ps(p, r));
+  for (int m = 0; m < 2; ++m) {
+    __m256 row[8];
+    for (int j = 0; j < 8; ++j) {
+      const int i = m * 8 + j;
+      const __m256 t = _mm256_add_ps(_mm256_add_ps(_mm256_load_ps(chain[0][i]), _mm256_load_ps(chain[1][i])),
+                                     _mm256_add_ps(_mm256_load_ps(chain[2][i]), _mm256_load_ps(chain[3][i])));
+      row[j] = _mm256_mul_ps(p, _mm256_castsi256_ps(_mm256_slli_epi32(round_bf16(t), 16)));
+    }
+    turn_floats(row);
+    for (int i = 0; i < 8; ++i) _mm256_storeu_ps(out + part * kPart + m * 64 + i * 8, row[i]);
   }
 }
 
@@ -218,62 +258,6 @@ void find_used(const uint16_t* x, int n, uint32_t* used) {
     };
     const __m256i bytes = _mm256_permute4x64_epi64(_mm256_packs_epi16(half(i), half(i + 16)), 0xd8);
     used[i / 32] = ~uint32_t(_mm256_movemask_epi8(bytes));
-  }
-}
-
-// One strip of the second matrix, 32 columns, from [row][16 bytes] to the column layout.
-void pack_strip(uint8_t* strip, int latent, uint8_t* scratch) {
-  std::memcpy(scratch, strip, size_t(latent) * kStrip / 2);
-  const __m256i nibble = _mm256_set1_epi32(15);
-  for (int half = 0; half < latent / 64; ++half) {
-    const uint8_t* rows = scratch + half * 64 * 16;
-    __m256i word[4][8];  // [columns / 8][i]: nibble j comes from row 8 j + i
-    for (int i = 0; i < 8; ++i)
-      for (int q = 0; q < 4; ++q) {
-        __m256i all = _mm256_setzero_si256();
-#pragma GCC unroll 8
-        for (int j = 0; j < 8; ++j) {
-          int32_t codes;
-          std::memcpy(&codes, rows + (j * 8 + i) * 16 + q * 4, 4);
-          const __m256i columns = _mm256_and_si256(
-              _mm256_srlv_epi32(_mm256_set1_epi32(codes), _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28)), nibble);
-          all = _mm256_or_si256(all, _mm256_slli_epi32(columns, 4 * j));
-        }
-        word[q][i] = all;
-      }
-    for (int q = 0; q < 4; ++q) {
-      __m256i a[8], b[8];
-      for (int k = 0; k < 4; ++k) {
-        a[2 * k] = _mm256_unpacklo_epi32(word[q][2 * k], word[q][2 * k + 1]);
-        a[2 * k + 1] = _mm256_unpackhi_epi32(word[q][2 * k], word[q][2 * k + 1]);
-      }
-      for (int k = 0; k < 8; k += 4) {
-        b[k] = _mm256_unpacklo_epi64(a[k], a[k + 2]);
-        b[k + 1] = _mm256_unpackhi_epi64(a[k], a[k + 2]);
-        b[k + 2] = _mm256_unpacklo_epi64(a[k + 1], a[k + 3]);
-        b[k + 3] = _mm256_unpackhi_epi64(a[k + 1], a[k + 3]);
-      }
-      for (int c = 0; c < 8; ++c) {
-        const __m256i column = c < 4 ? _mm256_permute2x128_si256(b[c], b[c + 4], 0x20)
-                                     : _mm256_permute2x128_si256(b[c - 4], b[c], 0x31);
-        uint8_t* to = strip + int64_t(half / 2 * kStrip + q * 8 + c) * kColumnBytes + half % 2 * 32;
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(to), column);
-      }
-    }
-  }
-}
-
-// And back.
-void unpack_strip(uint8_t* strip, int latent, uint8_t* scratch) {
-  const int bytes = latent * kStrip / 2;
-  std::memcpy(scratch, strip, bytes);
-  std::memset(strip, 0, bytes);
-  for (int row = 0; row < latent; ++row) {
-    const int r = row % kPart, m = r / 64, j = r % 64 / 8, i = r % 8;
-    for (int col = 0; col < kStrip; ++col) {
-      const int from = (row / kPart * kStrip + col) * kPart + m * 64 + i * 8 + j;
-      strip[row * 16 + col / 2] |= (scratch[from / 2] >> (from % 2 * 4) & 15) << (col % 2 * 4);
-    }
   }
 }
 
@@ -585,23 +569,6 @@ extern "C" {
 
 int64_t hipengine_host_experts_mail_bytes(int latent, int top_k) {
   return int64_t(sizeof(Mail)) + int64_t(kMaxTokens) * latent * 2 + int64_t(kMaxTokens) * top_k * latent * 4;
-}
-
-// Put the second matrices of `count` experts into the column layout, or back.
-int hipengine_host_experts_flip(uint8_t* down, int64_t count, int latent, int hidden, int pack, int threads) {
-  if (!down || count < 1 || latent % kPart || hidden % kStrip || threads < 1) return 1;
-  const int64_t strips = count * (hidden / kStrip), bytes = int64_t(latent) * kStrip / 2;
-  std::atomic<int64_t> next{0};
-  std::vector<std::thread> pool;
-  for (int t = 0; t < threads; ++t)
-    pool.emplace_back([&] {
-      std::vector<uint8_t> scratch(bytes);
-      for (int64_t s; (s = next.fetch_add(64)) < strips;)
-        for (int64_t i = s; i < std::min(s + 64, strips); ++i) 
-          pack ? pack_strip(down + i * bytes, latent, scratch.data()) : unpack_strip(down + i * bytes, latent, scratch.data());
-    });
-  for (auto& t : pool) t.join();
-  return 0;
 }
 
 void* hipengine_host_experts_create(int latent, int hidden, int top_k, int threads, const uint16_t* activation) {

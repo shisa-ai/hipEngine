@@ -8,8 +8,12 @@ import pytest
 from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
 
 
-@pytest.mark.parametrize('n', [31, 32, 33, 128])
-def test_grouped_mxfp4_nibbles_and_tail(n):
+@pytest.mark.parametrize('n, k, tokens, zeros', [
+    (32, 128, 2, 0), (32, 32, 1, .5), (96, 256, 3, .9), (128, 4096, 1, .86), (160, 4128, 2, .86), (768, 4096, 4, .86),
+    (768, 4096, 8, 0), (768, 4096, 12, .86), (416, 9216, 3, .5), (64, 512, 2, 1),
+])
+def test_second_matrices_by_column_give_exact_sums(n, k, tokens, zeros):
+    """Small integers make every sum exact, so skipped columns, shared loads and order cannot hide."""
     try:
         ctypes.CDLL('libamdhip64.so')
     except OSError:
@@ -22,32 +26,53 @@ def test_grouped_mxfp4_nibbles_and_tail(n):
     arch = hip_target_arch_for_backend(resolve_backend('auto'))
     if arch not in ('gfx1100', 'gfx1151'):
         pytest.skip('requires a supported Radeon')
-    runtime = get_hip_runtime()
-    alloc = DeviceAllocator(runtime)
+    runtime, glue, rng = get_hip_runtime(), NemochonkGlue(arch), np.random.default_rng(n + k)
+    alloc, experts, top_k = DeviceAllocator(runtime), 7, 5
 
     def upload(a):
         ptr = alloc.alloc(a.nbytes)
         runtime.memcpy(ptr, a.ctypes.data, a.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
         return ptr
 
+    def read(ptr, shape, dtype):
+        out = np.empty(shape, dtype)
+        runtime.memcpy(out.ctypes.data, ptr, out.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        return out
+
+    def packed(codes):
+        return (codes[..., ::2] | codes[..., 1::2] << 4).astype(np.uint8)
+
     try:
-        k = 128
-        codes = (np.arange(n)[:, None] + np.arange(k)) % 16
-        packed = (codes[:, ::2] | (codes[:, 1::2] << 4)).astype(np.uint8)
-        strips = np.ascontiguousarray(packed.reshape(n, -1, 16).transpose(1, 0, 2))
-        x = np.random.default_rng(42).integers(-2, 3, (2, k)).astype(np.float32)
-        bits = (x.view(np.uint32) >> 16).astype(np.uint16)
-        got = np.empty((2, n), np.float32)
-        out = alloc.alloc(got.nbytes)
-        NemochonkGlue(arch).mxfp4_grouped_accum(
-            upload(bits), upload(strips), upload(np.full((k // 32, n), 127, np.uint8)),
-            upload(np.zeros(2, np.int32)), upload(np.ones(2, np.float32)), out, 2, 1, k, n)
-        runtime.memcpy(got.ctypes.data, out, got.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
-        mag = np.array([0., .5, 1., 1.5, 2., 3., 4., 6.], np.float64)
-        expected = x.astype(np.float64) @ np.concatenate((mag, -mag))[codes].T
-        np.testing.assert_array_equal(got, expected)
+        codes = rng.integers(0, 16, (experts, n, k))
+        scales = rng.integers(126, 129, (experts, n, k // 32)).astype(np.uint8)
+        weights, units = alloc.alloc(codes.size // 2), alloc.alloc(scales.size)
+        glue.repack_mxfp4_weights(upload(packed(codes)), upload(scales), weights, units, experts, n, k, by_column=True)
+        runtime.stream_synchronize(0)
+        parts = [codes[:, at:at + 256].reshape(experts, -1, k // 32, 32).transpose(0, 2, 3, 1) for at in range(0, n, 256)]
+        layout = np.concatenate([packed(part).reshape(experts, k // 32, -1) for part in parts], 2)
+        np.testing.assert_array_equal(read(weights, (experts, k // 32, n * 16), np.uint8), layout)
+        np.testing.assert_array_equal(read(units, (experts, k // 32, n), np.uint8), scales.swapaxes(1, 2))
+
+        pairs = tokens * top_k
+        x = rng.integers(-2, 3, (pairs, k)) * (rng.random((pairs, k)) >= zeros)
+        x = np.where(x == 0, rng.choice([0., -0.], x.shape), x).astype(np.float32)
+        ids = np.concatenate([rng.permutation(experts)[:top_k] for _ in range(tokens)]).astype(np.int32)
+        ids[::6] = -1  # computed on the CPU
+        share = rng.integers(1, 5, pairs).astype(np.float32)
+        out = upload(np.full((pairs, n), 77, np.float32))
+        glue.mxfp4_grouped_accum(upload((x.view(np.uint32) >> 16).astype(np.uint16)), weights, units, upload(ids),
+                                 upload(share), out, tokens, top_k, k, n)
+        got = read(out, (pairs, n), np.float32)
     finally:
         alloc.free_all()
+    mag = np.array([0., .5, 1., 1.5, 2., 3., 4., 6.])
+    values = np.concatenate((mag, -mag))
+    matrix = values[codes] * np.repeat(np.exp2(scales.astype(np.float64) - 127), 32, 2)
+    exact = np.einsum('pnk,pk->pn', matrix[ids], x.astype(np.float64)).astype(np.float32)
+    bits = exact.view(np.uint32)
+    rounded = ((bits + 0x7fff + (bits >> 16 & 1)) & 0xffff0000).view(np.float32)
+    expected = np.where(ids[:, None] < 0, 77, rounded * share[:, None])
+    np.testing.assert_array_equal(got, expected)
 
 
 @pytest.mark.parametrize('slots', [20, 256, 300, 1000])

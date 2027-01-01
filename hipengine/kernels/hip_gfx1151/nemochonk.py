@@ -366,14 +366,6 @@ class NemochonkGlue:
             (x, w, scale, selected, out, pairs, top_k, k, n, clamp_scale),
         )
 
-    def mxfp4_dedup_accum(self, x, w, scale, selected, weights, accum, pairs,
-                           k, n):
-        self._call(
-            "hipengine_nemochonk_mxfp4_dedup_accum",
-            (_V, _V, _V, _V, _V, _V, _I, _I, _I),
-            (x, w, scale, selected, weights, accum, pairs, k, n),
-        )
-
     def sort_pairs_by_expert(self, selected, weights, pairs, n_experts, top_k,
                              expert_offsets, sorted_tokens, sorted_weights, sorted_orig,
                              chunk_expert, chunk_start, chunk_rows, chunk_count,
@@ -413,18 +405,18 @@ class NemochonkGlue:
             (table, float(clamp_scale)),
         )
 
-    def promote_experts(self, ids, state, source, dest, keys, slots, pairs, vectors, base, columns=False):
+    def promote_experts(self, ids, state, source, dest, keys, slots, pairs, vectors, base):
         self._call(
             "hipengine_nemo_promote",
-            (_V,) * 7 + (_I,) * 6,
-            (ids, state, *source, dest, keys, slots, pairs, vectors, base, int(columns)),
+            (_V,) * 7 + (_I,) * 5,
+            (ids, state, *source, dest, keys, slots, pairs, vectors, base),
         )
 
-    def copy_experts(self, slots_ptr, experts_ptr, source, dest, slots, pairs, vectors, columns=False):
+    def copy_experts(self, slots_ptr, experts_ptr, source, dest, slots, pairs, vectors):
         self._call(
             "hipengine_nemo_copy_experts",
-            (_V,) * 7 + (_I,) * 4,
-            (slots_ptr, experts_ptr, *source, dest, slots, pairs, vectors, int(columns)),
+            (_V,) * 7 + (_I,) * 3,
+            (slots_ptr, experts_ptr, *source, dest, slots, pairs, vectors),
         )
 
     def split_routes(self, ids, weights, latent, state, mail, copies, *, keys, slots, pairs, tokens, width,
@@ -460,11 +452,11 @@ class NemochonkGlue:
             (chunk_expert, chunk_count, lookup, pooled, host, max_chunks),
         )
 
-    def repack_mxfp4_weights(self, w_src, s_src, w_dst, s_dst, count, n, k):
+    def repack_mxfp4_weights(self, w_src, s_src, w_dst, s_dst, count, n, k, by_column):
         self._call(
             "hipengine_nemochonk_repack_mxfp4_weights",
-            (_V, _V, _V, _V, _I, _I, _I),
-            (w_src, s_src, w_dst, s_dst, count, n, k),
+            (_V, _V, _V, _V, _I, _I, _I, _I),
+            (w_src, s_src, w_dst, s_dst, count, n, k, int(by_column)),
         )
 
     def sorted_mxfp4_panel_relu2(self, routed_in, w, scale, sorted_tokens,

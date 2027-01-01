@@ -14,7 +14,6 @@ from hipengine.core.build import build_hip
 _V, _I, _I64, _U = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_uint32
 _SIGNATURES = {
     "mail_bytes": (_I64, (_I, _I)),
-    "flip": (_I, (_V, _I64, _I, _I, _I, _I)),
     "create": (_V, (_I, _I, _I, _I, _V)),
     "destroy": (None, (_V,)),
     "submit": (None, (_V,) * 6 + (_U, _I)),
@@ -71,12 +70,6 @@ MAIL_TOKENS = 8
 
 def mail_bytes(latent: int, top_k: int) -> int:
     return int(_library().hipengine_host_experts_mail_bytes(latent, top_k))
-
-
-def flip_down(pointer: int, experts: int, latent: int, hidden: int, *, pack: bool) -> None:
-    """Put a strip-major bank of second matrices into the column layout in place, or back."""
-    if _library().hipengine_host_experts_flip(pointer, experts, latent, hidden, pack, physical_cores()):
-        raise ValueError(f"cannot repack {experts} experts of {hidden} x {latent}")
 
 
 class HostExperts:

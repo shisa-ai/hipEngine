@@ -133,6 +133,11 @@ libraries, 2026-12-18) against the pinned snapshot above:
   verification pass. With eight slots this frees 1.5 GiB for experts. On 23.6 GiB of a W7900, four
   chat prompts went from 93.5 to 96.9 tok/s and with MTP from 116.2 to 124.2
   ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-shared-snapshots-9KtRcKVKTRwp.md)).
+- Second expert matrix without the columns of zeros (2027-01-01, `gfx1100`): the activation leaves
+  about one hidden value in seven, and passes of up to 64 rows now load only the columns of those,
+  as the CPU did before. W7900, four chat prompts: 118.9 -> 124.2 tok/s and with MTP 168.1 -> 185.5
+  with the whole card, 96.5 -> 98.0 and about 127 -> 130 with 23.6 GiB of it, and the same tokens
+  ([measurements](../../benchmarks/experiments/2027-01-01-nemochonk-sparse-second-matrix-a9eEcZFgwx1z.md)).
 - Exact LM-head screening (`acc186435`, replaced on 2027-01-01): greedy target verification and
   resident AR/MTP argmax screen all vocabulary rows with a per-row signed Q8
   coarse table and residual radius, then rescore survivors with the exact BF16

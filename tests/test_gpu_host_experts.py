@@ -6,13 +6,13 @@ import time
 import numpy as np
 import pytest
 
-from hipengine.kernels.host_x86.mxfp4_experts import HostExperts, flip_down, host_supports_experts
+from hipengine.kernels.host_x86.mxfp4_experts import HostExperts, host_supports_experts
 
 pytestmark = pytest.mark.skipif(not host_supports_experts(), reason='needs an x86 host with AVX2')
 
 
 @pytest.mark.parametrize('latent, hidden, tokens, threads', [
-    (128, 256, 1, 1), (256, 512, 3, 4), (768, 4096, 1, 16), (768, 4096, 2, 7), (768, 4096, 8, 16),
+    (128, 256, 1, 1), (384, 512, 3, 4), (768, 4096, 1, 16), (768, 4096, 2, 7), (768, 4096, 8, 16),
     (768, 4096, 30, 16), (128, 256, 30, 3),
 ])
 def test_cpu_experts_give_the_bits_of_the_gpu(latent, hidden, tokens, threads):
@@ -43,7 +43,7 @@ def test_cpu_experts_give_the_bits_of_the_gpu(latent, hidden, tokens, threads):
         return out
 
     w1 = rng.integers(0, 256, (experts, latent // 32, hidden, 16), np.uint8)
-    w2 = rng.integers(0, 256, (experts, hidden // 32, latent, 16), np.uint8)
+    w2 = rng.integers(0, 256, (experts, hidden, latent // 2), np.uint8)
     # Mostly the scales of real experts, and a few at the ends of the range.
     s1 = rng.integers(118, 123, (experts, latent // 32, hidden), np.uint8)
     s2 = rng.integers(112, 120, (experts, hidden // 32, latent), np.uint8)
@@ -66,9 +66,6 @@ def test_cpu_experts_give_the_bits_of_the_gpu(latent, hidden, tokens, threads):
         alloc.free_all()
     assert .2 < (middle == 0).mean() < .8
 
-    original = w2.copy()
-    flip_down(w2.ctypes.data, experts, latent, hidden, pack=True)
-    assert not np.array_equal(w2, original)
     bank = tuple(a.ctypes.data for a in (w1, s1, w2, s2))
     cpu = HostExperts(latent=latent, hidden=hidden, top_k=top_k, activation=activation, threads=threads)
     try:
@@ -97,8 +94,6 @@ def test_cpu_experts_give_the_bits_of_the_gpu(latent, hidden, tokens, threads):
             assert np.isnan(got[~mine]).all()
     finally:
         cpu.close()
-    flip_down(w2.ctypes.data, experts, latent, hidden, pack=False)
-    np.testing.assert_array_equal(w2, original)
 
 
 def test_cpu_experts_stay_close_to_float64():
@@ -106,7 +101,7 @@ def test_cpu_experts_stay_close_to_float64():
     latent, hidden, experts, rows, clamp = 768, 4096, 3, 6, 16.0
     rng = np.random.default_rng(5)
     w1 = rng.integers(0, 256, (experts, latent // 32, hidden, 16), np.uint8)
-    w2 = rng.integers(0, 256, (experts, hidden // 32, latent, 16), np.uint8)
+    w2 = rng.integers(0, 256, (experts, hidden, latent // 2), np.uint8)
     s1 = rng.integers(118, 123, (experts, latent // 32, hidden), np.uint8)
     s2 = rng.integers(112, 120, (experts, hidden // 32, latent), np.uint8)
     bits = (rng.normal(size=(rows, latent)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
@@ -115,11 +110,12 @@ def test_cpu_experts_stay_close_to_float64():
     magnitude = np.array([0., .5, 1., 1.5, 2., 3., 4., 6.])
     values = np.concatenate((magnitude, -magnitude))
 
-    def times(w, s, v):
-        """Product with strips of 32 columns: 16 bytes for each row, the lower half first."""
-        codes = np.stack((w & 15, w >> 4), -1).reshape(*w.shape[:2], 32)
-        matrix = values[codes] * np.exp2(s.astype(np.float64) - 127)[..., None]
-        return v @ matrix.transpose(1, 0, 2).reshape(w.shape[1], -1).T
+    def times(codes, s, v):
+        """Product with a matrix of [row, column] codes. Each row has a scale for 32 columns."""
+        return v @ (values[codes] * np.repeat(np.exp2(s.astype(np.float64) - 127).T, 32, 1)).T
+
+    def halves(w):
+        return np.stack((w & 15, w >> 4), -1)
 
     def relu2(v):
         return np.maximum(clamp * np.tanh(v / clamp), 0) ** 2
@@ -128,9 +124,10 @@ def test_cpu_experts_stay_close_to_float64():
         every = (np.arange(1 << 16, dtype=np.uint32) << 16).view(np.float32).astype(np.float64)
         table = relu2(every).astype(np.float32).view(np.uint32)
     activation = ((table + 0x7fff + (table >> 16 & 1)) >> 16).astype(np.uint16)
-    expected = np.stack([times(w2[e], s2[e], relu2(times(w1[e], s1[e], x))) * weights[:, e:e + 1].astype(np.float64)
+    up = halves(w1).swapaxes(1, 2).reshape(experts, hidden, latent)
+    down = halves(w2).reshape(experts, -1, latent // 256, 32, 256).transpose(0, 2, 4, 1, 3).reshape(experts, latent, hidden)
+    expected = np.stack([times(down[e], s2[e], relu2(times(up[e], s1[e], x))) * weights[:, e:e + 1].astype(np.float64)
                          for e in range(experts)], 1).reshape(rows * experts, latent)
-    flip_down(w2.ctypes.data, experts, latent, hidden, pack=True)
     cpu = HostExperts(latent=latent, hidden=hidden, top_k=experts, activation=activation, threads=4)
     try:
         ids = np.tile(np.arange(experts, dtype=np.int32), (rows, 1))
