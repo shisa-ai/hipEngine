@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Does the screened output head of Qwen4 or NemoChonk find the tokens of the whole head on real model states?
+"""Does the screened output head of Qwen4, Gemma 4 or NemoChonk find the tokens of the whole head on real model states?
 
 Every text is read by the model, and its rows are judged 16 at a time. For each row the whole head and the
 screen get the same input. Reported for each text:
@@ -212,6 +212,18 @@ def figures(rows: dict[str, np.ndarray]) -> dict[str, object]:
     }
 
 
+def read_gemma4(runner, judge: Judge, tokens: list[int], positions: int, *, requests: int) -> dict[str, np.ndarray]:
+    """Read ``positions`` tokens as so many prompts one after the other, 16 at a time, and judge every row."""
+
+    parts, each = [], positions // requests // ROWS * ROWS
+    for request in range(requests):
+        runner.reset()
+        for at in range(request * each, (request + 1) * each, ROWS):
+            logits = runner.forward(tokens[at:at + ROWS], apply_softcap=False, logits_rows=ROWS, verification=True)
+            parts.append(judge(logits.argmax(axis=1), runner._normalized.ptr, runner._logits.ptr))
+    return {name: np.concatenate([part[name] for part in parts]) for name in parts[0]}
+
+
 @contextmanager
 def opened(model: str, positions: int):
     """The model's tokenizer, its screen, and a function that reads a text and judges its rows."""
@@ -231,6 +243,13 @@ def opened(model: str, positions: int):
                 generator = generator.inner
             runner = generator._ensure_runner()
             yield generator.tokenizer, runner._screen, partial(read_nemochonk, runner)
+            return
+        if hasattr(generator, "verify_dense_exact"):  # Gemma 4.
+            from hipengine.runtime.gemma4 import Gemma4Runner
+
+            with closing(Gemma4Runner(weights=generator._ensure_runner().weights, capacity=positions + 16, max_block=ROWS,
+                                      max_logits_rows=ROWS, verify_dense_exact=False, screened_head=True)) as runner:
+                yield generator.tokenizer, runner._screen, partial(read_gemma4, runner)
             return
         with closing(make_qwen4_exp_ar_batch_runner(
                 generator, state_slots=4, max_positions=positions + 16, check_rows=ROWS)) as batch:

@@ -135,6 +135,7 @@ class Gemma4MTPOperation:
     budget: int = 0
     select: Any = None  # The token drafted from a row of the head, or None to end the draft without it.
     goes_on: Any = None  # Whether to draft a further token.
+    greedy: bool = False  # Whether the likeliest token of each row is all that a check has to return.
     output: GenerationOutput | None = None
     terminal: bool = False
 
@@ -543,8 +544,10 @@ class Gemma4MTPTextProvider:
             # `rows[i]`, and the token after `accepted` drafts comes from
             # `rows[accepted]`, so the row count is len(drafts) + 1.
             verify_started = time.perf_counter()
-            rows = yield Gemma4MTPOperation("verify", runner, tuple([token, *drafts]))
-            if rows.ndim == 1:
+            rows = yield Gemma4MTPOperation("verify", runner, tuple([token, *drafts]),
+                                            greedy=not sampler.processes_logits)
+            only_tokens = rows.dtype.kind == "i"
+            if rows.ndim == 1 and not only_tokens:
                 # ``Gemma4Runner.forward`` returns a flat ``(vocab,)`` array for
                 # the one-row count and a ``(rows, vocab)`` array above it, and a
                 # zero-draft cycle is exactly that one-row case. Row 0 is read
@@ -580,7 +583,8 @@ class Gemma4MTPTextProvider:
                         sampler.pop_forced_token()
                     sampler.observe(drafts[observed])
                     observed += 1
-                row = sampler.row_law(rows[index])
+                row = (Gemma4RowLaw(law=Gemma4Distribution.point_mass(int(rows[index]))) if only_tokens
+                       else sampler.row_law(rows[index]))
                 forced_at_row.append(row.forced_token_id)
                 row_laws.append(row)
                 return row.law

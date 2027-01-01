@@ -75,12 +75,16 @@ class _Head:
 class _Workspace:
     def __init__(self):
         self.widths = []
+        self.screened = False  # Whether it answers greedy checks with tokens.
+        self.asked_greedy = []
 
-    def forward_batch(self, runners, token_rows, *, verification):
+    def forward_batch(self, runners, token_rows, *, verification, greedy=False):
         self.widths.append(len(runners))
+        self.asked_greedy.append(greedy)
         assert len(set(map(id, runners))) == len(runners)
-        return [runner.forward(tokens, logits_rows=len(tokens), verification=verification).reshape(len(tokens), -1)
+        rows = [runner.forward(tokens, logits_rows=len(tokens), verification=verification).reshape(len(tokens), -1)
                 for runner, tokens in zip(runners, token_rows)]
+        return [row.argmax(axis=1) for row in rows] if greedy and self.screened else rows
 
     def close(self):
         pass
@@ -130,6 +134,23 @@ def test_shared_scheduler_packs_mtp_and_preserves_ragged_request_ids(width):
     assert width in resident._proposal_widths
     assert len(resident._available) == 4
     assert resident.active_request_ids == ()
+
+
+@pytest.mark.parametrize("others,greedy", [({}, True), ({"logit_bias": ((3, 0.5),)}, False), ({"logprobs": 1}, False)])
+def test_only_a_check_of_plain_greedy_requests_asks_for_tokens_alone(others, greedy):
+    driver, resident = _driver()
+    resident._workspace.screened = True
+    requests = [_request(3), replace(_request(5), **others)]
+    submissions = [driver.submit_detailed(request) for request in requests]
+    for _ in range(40):
+        if all(map(driver.generation_complete, submissions)):
+            break
+        driver.poll(max_ticks=1)
+    first, second = (driver.take_result(submission)[0].generated_token_ids for submission in submissions)
+    assert first == tuple(_greedy_reference(3, 15)) and len(second) == 15
+    workspace = resident._workspace
+    assert 2 in workspace.widths
+    assert {asked for asked, width in zip(workspace.asked_greedy, workspace.widths) if width == 2} == {greedy}
 
 
 def test_staggered_cycles_pack_with_bounded_unpublished_lookahead():

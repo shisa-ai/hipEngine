@@ -14,13 +14,13 @@ def session():
 
 
 @contextmanager
-def _batch(session):
+def _batch(session, **options):
     from hipengine.runtime.gemma4 import Gemma4Runner
 
     owners = [Gemma4Runner(weights=session.backbone_weights, capacity=128,
                           max_logits_rows=5) for _ in range(4)]
     workspace = Gemma4Runner(weights=session.backbone_weights, capacity=128,
-                            max_logits_rows=20)
+                            max_logits_rows=20, **options)
     prompts = [list(TEMPLATED) + [17] * i for i in range(4)]
     try:
         first = [int(np.argmax(owner.forward(prompt))) for owner, prompt in zip(owners, prompts)]
@@ -45,6 +45,31 @@ def test_real_target_batch_matches_independent_requests(session):
         actual = workspace.forward_batch(owners, candidate_rows, verification=True)
         for reference, result in zip(expected, actual):
             np.testing.assert_array_equal(result, reference)
+
+
+@_needs
+def test_greedy_batch_finds_the_tokens_of_the_whole_head(session, monkeypatch):
+    with _batch(session, screened_head=True) as (owners, workspace, prompts, first):
+        rows = [[token] for token in first]
+        for count, (owner, row) in enumerate(zip(owners, rows)):  # What the model itself says next, as in an answer.
+            for _ in range(count):
+                row.append(int(np.argmax(owner.forward(row[-1:]))))
+        assert workspace._screen is not None and workspace._screen.sketch is session.backbone_weights.head_sketch
+
+        def read(**how):
+            for owner, prompt in zip(owners, prompts):
+                owner.rewind(len(prompt))
+            return workspace.forward_batch(owners, rows, verification=True, **how)
+
+        whole = read()
+        tokens = read(greedy=True)
+        for logits, found, owner, prompt, row in zip(whole, tokens, owners, prompts, rows):
+            assert found.dtype == np.int64 and found.tolist() == logits.argmax(axis=1).tolist()
+            assert owner.position == len(prompt) + len(row)
+        # Where the sketch cannot tell, the same rows go through the whole head.
+        monkeypatch.setattr(workspace._screen, "tokens", lambda count: None)
+        for logits, again in zip(whole, read(greedy=True)):
+            np.testing.assert_array_equal(logits, again)
 
 
 @_needs

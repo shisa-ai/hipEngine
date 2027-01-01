@@ -77,6 +77,7 @@ from hipengine.kernels.hip_gfx1100.gemma4.gemma4_norm import (
 from hipengine.loading.gguf import GGUFReader
 from hipengine.loading.gemma4_gguf import Gemma4GGUFConfig, gemma4_gguf_config_from_metadata
 from hipengine.loading.gemma4_gguf_device import (
+    LAYOUT_RAW_GGUF,
     Gemma4GGUFDeviceWeight,
     Gemma4GGUFWeightSpec,
     can_fuse_gguf_device_weights,
@@ -437,6 +438,7 @@ class Gemma4DeviceWeights:
     # Empty on a synthetic/legacy weights object, which falls back to the
     # config's single value.
     dense_intermediate: tuple[int, ...] = ()
+    head_sketch: Any = field(default=None, repr=False)  # Of the output head, made by its first user.
     _owned: list[Any] = field(default_factory=list, repr=False)
     _freed: bool = field(default=False, repr=False)
 
@@ -446,6 +448,8 @@ class Gemma4DeviceWeights:
         if self._freed:
             return
         self._freed = True
+        if self.head_sketch is not None:
+            self.head_sketch.close()
         for item in self._owned:
             item.free()
         self._owned.clear()
@@ -1097,6 +1101,10 @@ class Gemma4Runner:
     #: prefill kernels: faster for a wide block, and equal to one-token decode
     #: only within the production numerical envelope.
     verify_dense_exact: bool = True
+    #: Whether :meth:`forward_batch` finds the tokens of greedy requests with the
+    #: sketch of the output head, where there are kernels for it. Needs 2 MB for
+    #: each logits row, and 210 MB for the sketch that all runners share.
+    screened_head: bool = False
     #: The prefill-attention variants the execution profile requests, or ``None``
     #: for the layer's own automatic route selection. Verification passes the
     #: explicit strict variant rather than ``None`` so a verify block does not
@@ -1155,6 +1163,7 @@ class Gemma4Runner:
     # Rows of post-output_norm state left in ``_normalized`` by the most recent
     # forward that asked for ``return_hidden``; 0 when the caller did not.
     _normalized_hidden_rows: int = field(default=0, repr=False)
+    _screen: Any = field(default=None, repr=False)
     _closed: bool = field(default=False, repr=False)
     _q8_mmq_policy: Any = field(default=None, repr=False)
     _q8_mmq_library: Any = field(default=None, repr=False)
@@ -1247,6 +1256,9 @@ class Gemma4Runner:
             self._argmax_scratch = self._alloc(
                 gemma4_logit_argmax_scratch_bytes(int(config.vocab_size or 0))
             )
+
+            if self.screened_head:
+                self._screen = self._make_screen()
 
             # One attention workspace serves every layer. The workspace is
             # transient -- a layer's launch chain finishes with it before the
@@ -1501,6 +1513,20 @@ class Gemma4Runner:
             )
             self._kv_base[index] = 0
 
+    def _make_screen(self) -> Any:
+        """What finds greedy tokens without the whole output head, or None without kernels for it."""
+
+        from hipengine.kernels.hip_gfx1100.quant.gguf_screened_head import ScreenedHead
+        from hipengine.runtime.head_sketch import sketch_of
+
+        config, head = self.weights.config, self.weights.lm_head or self.weights.embed_tokens
+        vocab, hidden = int(config.vocab_size or 0), int(config.hidden_size)
+        if head.spec.layout != LAYOUT_RAW_GGUF or tuple(head.spec.source.shape) != (vocab, hidden):
+            return None
+        sketch = sketch_of(self.weights, head.allocation("raw").tensor.ptr, quant=head.spec.quant_key,
+                           features=hidden, vocabulary=vocab, backend=self.weights.backend)
+        return None if sketch is None else ScreenedHead(sketch, self.max_logits_rows, inputs="bf16")
+
     def _release_owned(self) -> None:
         """Free every allocation this runner owns, once.
 
@@ -1510,6 +1536,9 @@ class Gemma4Runner:
         """
 
         self._prefill_stage_release()
+        if self._screen is not None:
+            self._screen.close()
+            self._screen = None
         for scratch in self._scratches:
             scratch.free()
         if self._int8_kv is not None:
@@ -2169,6 +2198,7 @@ class Gemma4Runner:
         *,
         verification: bool = True,
         apply_softcap: bool = True,
+        greedy: bool = False,
     ) -> list[np.ndarray]:
         """Run several requests through one physically packed block.
 
@@ -2223,7 +2253,10 @@ class Gemma4Runner:
 
         Returns one ``(rows, vocab)`` logits array per request, in the order
         given, with ``final_logit_softcapping`` applied unless
-        ``apply_softcap=False``. Each runner's position advances by its own row
+        ``apply_softcap=False``. With ``greedy=True`` it returns only the
+        likeliest token of each row, as ``(rows,)`` integers, where
+        ``screened_head`` is on and there are kernels for it. The cap keeps the
+        order of the logits, so it changes no such token. Each runner's position advances by its own row
         count, its ``hidden_state(row)`` is preserved for its own rows, and its
         sliding caches are rebased exactly as its own forward would have
         rebased them.
@@ -2264,6 +2297,7 @@ class Gemma4Runner:
             len(rows) == runner.max_block for runner, rows in zip(requests, batch)
         )
 
+        screen = self._screen if greedy else None
         packed_tokens = [token for rows in batch for token in rows]
         ids = np.ascontiguousarray(packed_tokens, dtype=np.int64)
         enqueue_host_to_device(
@@ -2366,6 +2400,7 @@ class Gemma4Runner:
                 verification=bool(verification),
                 decode_phase=False,
                 packed_segments=segments,
+                screen=screen,
             )
 
         # Hand each request its own rows of the final hidden state, so
@@ -2385,14 +2420,18 @@ class Gemma4Runner:
                 0,
             )
 
+        tokens = None if screen is None else self._screened_tokens(screen, total)
         cap = config.final_logit_softcapping
-        if apply_softcap and cap:
+        if tokens is None and apply_softcap and cap:
             gemma4_logit_softcap_f32(
                 self._logits.ptr, total * vocab, float(np.float32(cap)), stream=0
             )
 
         results: list[np.ndarray] = []
         for rows, offset in zip(batch, offsets):
+            if tokens is not None:
+                results.append(tokens[offset : offset + len(rows)])
+                continue
             rows_i = len(rows)
             logits = np.empty((rows_i, vocab), dtype=np.float32)
             copy_device_to_host(
@@ -2427,6 +2466,15 @@ class Gemma4Runner:
         # ``normalized_hidden`` describe the packed block it just ran.
         self._last_rows = total
         return results
+
+    def _screened_tokens(self, screen: Any, rows: int) -> np.ndarray | None:
+        """What the screen found for the rows of the last block. Where it cannot tell, None, after the whole head."""
+
+        tokens = screen.tokens(rows)
+        if tokens is not None and int(tokens.max()) < int(self.weights.config.vocab_size or 0):
+            return tokens
+        self._launch_head(self._normalized.ptr, rows, stream=0)  # Logits that are not finite end here as well.
+        return None
 
     def _validated_batch(
         self,
@@ -3059,6 +3107,7 @@ class Gemma4Runner:
         verification: bool = False,
         decode_phase: bool = False,
         packed_segments: Callable[[int], Sequence[Gemma4PackedSegment]] | None = None,
+        screen: Any = None,
     ) -> None:
         """Enqueue every device launch for this block on ``stream``.
 
@@ -3304,11 +3353,20 @@ class Gemma4Runner:
             config.rms_norm_eps,
             stream=stream,
         )
-        head = self.weights.lm_head or self.weights.embed_tokens
         # ``_collect_block`` copies this many rows home; the decode-graph path
         # reads the same field so a capture that leaves it at one still copies
         # exactly the row it projected.
         self._last_logits_rows = head_rows
+        if screen is not None:
+            screen.launch(head_input, head_rows, stream=stream)
+        else:
+            self._launch_head(head_input, head_rows, stream=stream)
+
+    def _launch_head(self, head_input: int, head_rows: int, *, stream: int) -> None:
+        """Project normalized rows onto the whole vocabulary, into ``_logits``."""
+
+        head = self.weights.lm_head or self.weights.embed_tokens
+        vocab, hidden = int(self.weights.config.vocab_size or 0), int(self.weights.config.hidden_size)
         chunks = -(-head_rows // _LOGITS_ROW_CHUNK)
         start = 0
         for chunk in range(chunks):

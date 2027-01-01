@@ -765,6 +765,12 @@ class Gemma4GGUFGenerator:
 
         return getattr(self, "execution_profile", None) != "production"
 
+    @property
+    def screened_head(self) -> bool:
+        """Whether greedy requests may get their tokens from the sketch of the output head."""
+
+        return getattr(self, "execution_profile", None) in ("production", "fast")
+
     def _resolve_prefill_attention_variants(self) -> tuple[str, ...] | None:
         """The prefill-attention variants the execution profile selects, if any.
 

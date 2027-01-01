@@ -78,7 +78,7 @@ class Gemma4ResidentModelRunner:
         self._target_widths = deque(maxlen=256)
         self._proposal_widths = deque(maxlen=256)
 
-    def _new_runner(self, source, *, logits_rows, storage="bf16", scale_dtype="fp16"):
+    def _new_runner(self, source, *, logits_rows, storage="bf16", scale_dtype="fp16", screened_head=False):
         return Gemma4Runner(
             weights=source.weights, capacity=max(source.capacity, logits_rows),
             max_block=max(source.max_block, logits_rows),
@@ -90,7 +90,7 @@ class Gemma4ResidentModelRunner:
             prefill_attention_variants=source.prefill_attention_variants,
             decode_attention_variants=source.decode_attention_variants,
             exact_prefill_attention_variants=source.exact_prefill_attention_variants,
-            kv_storage=storage, kv_scale_dtype=scale_dtype,
+            kv_storage=storage, kv_scale_dtype=scale_dtype, screened_head=screened_head,
         )
 
     def prepare(self, *, max_sequence_length=None):
@@ -102,7 +102,8 @@ class Gemma4ResidentModelRunner:
         source = self.generator._ensure_runner()
         width = self.provider.max_drafts + 1
         try:
-            self._workspace = self._new_runner(source, logits_rows=min(4, self.capacity) * width)
+            self._workspace = self._new_runner(source, logits_rows=min(4, self.capacity) * width,
+                                               screened_head=bool(getattr(self.generator, "screened_head", False)))
             for _ in range(self.capacity):
                 self._owners.append(self._new_runner(source, logits_rows=width))
             self._available.extend(self._owners)
@@ -273,7 +274,7 @@ class Gemma4ResidentModelRunner:
         if verifying:
             logits = self._workspace.forward_batch(
                 [row.runner for row in verifying], [row.operation.tokens for row in verifying],
-                verification=True,
+                verification=True, greedy=all(row.operation.greedy for row in verifying),
             )
             self._target_widths.append(len(verifying))
             for row, result in zip(verifying, logits, strict=True):
