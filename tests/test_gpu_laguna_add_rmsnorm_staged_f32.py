@@ -7,7 +7,7 @@ import ctypes
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -321,9 +321,7 @@ def test_staged_f32_passes_independent_cpu_gate_and_keeps_unrounded_norm_boundar
     ).astype(np.float32)
     cpu_norm = cpu_ops.rmsnorm(unrounded_sum[None, :], weight, eps=_EPS).astype(np.float32)
     candidate_norm_f32 = bf16_to_float32(candidate_norm)[None, :]
-    quality = evaluate_logits(cpu_norm, candidate_norm_f32)
-    assert quality.kl_max <= 0.05
-    assert quality.top1_agreement >= 0.90
+    assert_operator_error(candidate_norm_f32, cpu_norm, bound=8e-3, bf16=True)
 
     rounded_sum = bf16_to_float32(float_array_to_bf16_bits(unrounded_sum))
     rounded_boundary_norm = float_array_to_bf16_bits(

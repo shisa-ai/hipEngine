@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hipengine.benchmark.correctness import evaluate_logits
+from tests._quantized_operator import assert_operator_error
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -16,11 +16,10 @@ from hipengine.core.memory import (
     host_array_ptr,
     malloc,
 )
-from hipengine.kernels.cpu_reference import gguf_quant_gemv
 from hipengine.kernels.hip_gfx1100 import quant
 from hipengine.kernels.hip_gfx1100.quant import gguf_k_gemv as kernel_mod
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
-from hipengine.quant.gguf import GGMLQuantizationType
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 from tests._gguf_synthetic_weights import (
     Q5_K_BLOCK_BYTES,
     make_q5_k_weight,
@@ -449,7 +448,7 @@ def test_q5_swar_pair_mixed_is_exact_and_leaves_q6_outputs_unchanged(
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
-def test_q5_swar_pair_passes_independent_cpu_kl_top1_gate(hip_context) -> None:
+def test_q5_swar_pair_matches_independent_cpu_product(hip_context) -> None:
     rng = np.random.default_rng(2026072601)
     rows, in_features, out_features = 10, 1024, 20
     x_bits = _f32_to_bf16(rng.normal(0.0, 0.2, size=(rows, in_features)))
@@ -483,9 +482,6 @@ def test_q5_swar_pair_passes_independent_cpu_kl_top1_gate(hip_context) -> None:
         axis=0,
     )
     np.testing.assert_array_equal(actual, expected)
-    reference = gguf_quant_gemv(
-        _bf16_to_f32(x_bits), weight, GGMLQuantizationType.Q5_K
-    )
-    quality = evaluate_logits(reference, _bf16_to_f32(actual))
-    assert quality.kl_max <= 0.05
-    assert quality.top1_agreement >= 0.90
+    w = dequantize_gguf_data(weight, GGMLQuantizationType.Q5_K)
+    reference = _bf16_to_f32(x_bits).astype(np.float64) @ w.astype(np.float64).T
+    assert_operator_error(_bf16_to_f32(actual), reference, bound=8e-3, bf16=True)

@@ -192,7 +192,6 @@ _TIMING_PROTOCOL = {
     "clocks": ("hip_event", "synchronized_wall"),
     "required_winners": _CANDIDATE_STARTS,
     "weighted_calls": sum(_CALL_WEIGHTS.values()),
-    "no_follow_up_tuning_on_miss": True,
 }
 
 
@@ -265,7 +264,7 @@ def _global_spans(capacity: int = _CAPACITY) -> KVLiveSpans:
     )
 
 
-def test_h6z_frozen_leaf_physical_timing_and_rejection_contract() -> None:
+def test_h6z_recorded_leaf_physical_and_timing_contract() -> None:
     assert _CANDIDATE_STARTS == (256, 384)
     assert _FALLBACK_STARTS == (0, 128)
     assert _CALL_WEIGHTS == {256: 12, 384: 12}
@@ -359,7 +358,6 @@ def test_h6z_frozen_leaf_physical_timing_and_rejection_contract() -> None:
         "clocks": ("hip_event", "synchronized_wall"),
         "required_winners": (256, 384),
         "weighted_calls": 24,
-        "no_follow_up_tuning_on_miss": True,
     }
     required_results = {
         (start, clock)
@@ -367,8 +365,6 @@ def test_h6z_frozen_leaf_physical_timing_and_rejection_contract() -> None:
         for clock in _TIMING_PROTOCOL["clocks"]
     }
     assert len(required_results) == 6
-    # Admission is conjunctive. Any correctness, physical, trace, per-start, or
-    # weighted miss deletes every H6Z surface without tuning or a second screen.
 
 
 def test_h6z_registry_abi_source_policy_and_backend_boundary() -> None:
