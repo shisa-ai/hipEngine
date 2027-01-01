@@ -138,9 +138,38 @@ the same artifact, quant and KV policy.
 | Check | Binding requirement |
 | --- | --- |
 | Gold-text likelihood | Teacher-forced NLL over committed gold text (hand-written answers to the canonical category suite, `benchmarks/prompts/quality-gate-gold-v1.jsonl`, 14 more mixed Japanese and English texts in `quality-gate-mixed-extra-v1.jsonl`, 12 more English and 12 more Japanese ones in `quality-gate-general-extra-v1.jsonl`, plus the long retrieval suite `benchmarks/prompts/qwen4exp-long-retrieval-v1.jsonl` for long-context models). Mean ΔNLL (production − strict) `<= 0.005` nats/token overall (≈0.5% perplexity) and `<= 0.02` in every category. |
-| Task battery | Every predeclared task check that applies to the model (long-context retrieval, code execution/tests, structured-output parsing, multilingual, tool schemas) passes at least as many items as `strict`, minus at most one item or 2%, whichever is larger. Retrieval must preserve or improve the number of correct gold answers versus `strict`. |
+| Task battery | Compare each applicable task separately, on identical requests. Use the paired retest below for sampled tasks (code, tools, instructions, math, vision). Long-context retrieval must preserve or improve the number of correct gold answers versus `strict`. Exact contracts still bind on the first miss. |
 | Determinism and finiteness | Three identical repeats under the same schedule; finite logits and state. |
 | Ownership | Every §3 surface exact under the applicable dynamic scenarios (ragged lengths, neighbor substitution, cancellation, width transitions). |
+
+**Paired task retest.** Per task, count strict-only passes minus candidate-only
+passes. A loss within one item or 2% of the sample, whichever is larger, passes.
+A larger loss is `unclear`: inspect the changed answers and freeze one additional
+representative set of unseen items before scoring either arm. Keep the same
+settings and task mix within that task. Pool both sets. Pass within the pooled
+allowance; fail if the loss exceeds the allowance on both independent sets.
+A pooled miss without replication remains pending, not a pass. Do not rerun
+identical greedy requests as independent evidence, discard items or keep
+sampling until green. See [task evals](reference/MODEL-EVALS.md) for commands.
+
+**Other outputs.** Apply the checks that match the product. Do not require
+text likelihood from a model that produces no text. Before comparing, freeze
+representative inputs, independent labels, slices and tolerances justified by
+user-visible quality, not the last kernel's rounding. Check the same artifact
+and preprocessing against the reference, overall and on each declared slice:
+
+- Retrieval embeddings: query a multi-document corpus with labeled relevance
+  and hard negatives. Preserve top-1 retrieval and mean reciprocal rank. A
+  single embedding cosine or MaxSim delta is diagnostic, not a ranking test.
+- Speech recognition and OCR: preserve word or character error rate by language
+  and input condition. For synthesis, check intelligibility and speaker identity
+  on held-out audio and compare listening samples blind for artifacts.
+- Forecasts: preserve the declared error metric by series group and horizon
+  on held-out future windows; check coverage for predicted intervals.
+
+Use no regression unless a justified margin was declared in advance. Missing
+labels or an inconclusive comparison leaves promotion pending. Keep the operator,
+finite-output, repeatability and ownership checks in every case.
 
 **Real change or rounding.** Rounding pushes the scores of different texts both
 ways; a real change keeps pushing one way. The tool prints each mean with a 95%
@@ -156,9 +185,9 @@ readings:
 | unclear, needs more texts | Zero is inside, and so is a loss above the limit | If the check failed, add texts |
 
 The reading never decides: the limits above do. When a category fails and reads
-`unclear`, investigate or raise the uncertainty with the lead. For a larger
-sample, freeze an unused set before scoring, add it as a further `--gold`
-file and count all texts regardless of outcome. An unclear failure still fails. One change in
+`unclear`, investigate and extend the sample without waiting for approval.
+Freeze an unused set before scoring, add it as a further `--gold` file and
+count all texts regardless of outcome. Report both results. A miss still fails. One change in
 twenty that is only rounding still reads as better or worse. Two texts settle
 nothing, because their margin is 13 standard errors.
 
@@ -171,6 +200,8 @@ Both overall and per-category limits apply. A better mean cannot offset a
 failing category. Report alongside, never as the decision: NLL of the same GGUF
 under llama.cpp, or of a BF16 teacher where available. A gap of more than 1%
 against llama.cpp on the same GGUF triggers a bug hunt in both of our profiles.
+Matched external quality can support a lead review of a disputed result; it
+does not waive a failed or missing internal check.
 
 **Tooling.** [`scripts/quality_gate.py`](../scripts/quality_gate.py) is the
 clearing command for the likelihood, retrieval, determinism and finiteness
@@ -249,6 +280,8 @@ long history for prompt changes. Verify the intended route ran. Promote after
 §§3–4 pass and the gain holds against the incumbent. Recheck affected evidence
 if the plan changes. Preserve required fallbacks; log temporary rollback or
 bisection routes in [`REFACTOR.md`](REFACTOR.md). There is no minimum gain.
+By campaign close, promote each retained win or record the specific blocker,
+evidence and next clearing command. Do not leave it indefinitely in `fast`.
 
 **Reject or withhold** only for a concrete, recorded reason:
 
@@ -264,8 +297,8 @@ A withheld route records the failing artifact and the command that would clear
 it. Missing evidence leaves promotion pending; it does not reject the idea or
 block users of the existing plan. If standard tooling cannot run, name the
 missing adapter or coverage, implement it or supply equivalent reproducible
-evidence under the same criteria. Escalate unresolved coverage to the lead;
-do not claim a pass or create an identity allowlist.
+evidence under the same criteria. Report unresolved coverage; do not claim a
+pass or create an identity allowlist.
 
 ## 6. Registry and runtime
 

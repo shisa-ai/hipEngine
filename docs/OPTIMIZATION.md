@@ -70,7 +70,8 @@ in every mode. A timing pass is not a quality certificate.
    pending §4.2 of [EXECUTION-PROFILES.md](EXECUTION-PROFILES.md). Continue a
    promising unfinished design under §2. At the end of an investigation remove
    losing experiments and temporary toggles; retain required fallbacks. Record
-   outcomes under §6.
+   outcomes under §6. By campaign close promote each retained `fast` win
+   or record the blocker, evidence and clearing command.
 8. **Confirm public selection.** Check the actual variant and fallback reason
    through `LLM.generate()` or `hipengine serve` with `fast` selected for a
    `fast` win. After promotion confirm the unset production default too.

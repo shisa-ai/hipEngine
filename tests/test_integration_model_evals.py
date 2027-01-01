@@ -87,11 +87,30 @@ def test_run_then_compare(service, tmp_path, capsys):
     service.answer = lambda body: (200, {"content": "and so on " * 9}, "length")
     assert _cli(service, tmp_path / "broken") == 0
     arms = ["--candidate", str(tmp_path / "broken"), "--reference", str(tmp_path / "strict")]
-    assert model_evals.main(["compare", *arms, "--output", str(tmp_path / "result.json")]) == 1
-    assert json.loads((tmp_path / "result.json").read_text())["tasks"]["math"]["net_loss"] == 4
+    assert model_evals.main(["compare", *arms, "--output", str(tmp_path / "result.json")]) == 3
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["tasks"]["math"]["net_loss"] == 4 and result["screen_only"]
+    assert model_evals.main(["compare", *arms, "--retest-candidate", str(tmp_path / "broken")]) == 2
     assert model_evals.main(["compare", *arms[2:], "--candidate", str(tmp_path / "strict")]) == 0
     out = capsys.readouterr().out
     assert "4 of 4" in out and "candidate: fake, production\n" in out and "not a gate result" in out
+
+
+def test_disjoint_task_retest(service, tmp_path):
+    paths = []
+    for i, source in enumerate(TASKS['math'].files):
+        for arm in ('candidate', 'reference'):
+            service.answer = _answer_correctly if arm == 'reference' else lambda body: (200, {}, 'length')
+            output = tmp_path / f'{arm}-{i}'
+            paths.extend(['--' + ('retest-' if i else '') + arm, str(output)])
+            assert model_evals.main(['run', '--model', 'fake', '--tasks', 'math', '--items', str(source),
+                                     '--base-url', f'http://127.0.0.1:{service.server_port}/v1',
+                                     '--output', str(output)]) == 0
+    result = tmp_path / 'comparison.json'
+    assert model_evals.main(['compare', *paths, '--output', str(result)]) == 1
+    assert json.loads(result.read_text())['decision'] == 'fail'
+    assert model_evals.main(['compare', *paths[:4], '--retest-candidate', paths[1],
+                             '--retest-reference', paths[3]]) == 2
 
 
 def test_failed_items_are_sent_again_and_finished_ones_are_not(service, tmp_path):

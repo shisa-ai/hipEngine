@@ -292,6 +292,28 @@ def test_truncated_replies_count_as_losses():
 def test_comparison_limit_on_both_sides(items, lost, passed):
     result = report.compare([_record(i, i >= lost) for i in range(items)], [_record(i) for i in range(items)])
     assert result["passed"] is passed and len(result["lost"]) == lost
+    assert result["decision"] == ("pass" if passed else "unclear")
+
+
+@pytest.mark.parametrize("first,second,decision", [(2, 2, "fail"), (2, -1, "pass"), (3, 0, "unclear"),
+                                                   (0, 2, "unclear"), (2, 1, "unclear")])
+def test_compare_additional_items_counts_both_samples(first, second, decision):
+    def arms(start, loss):
+        return tuple([{**_record(start + i, i >= n), "request_sha256": str(start + i)} for i in range(40)]
+                     for n in (loss, -loss))
+    result = report.compare(*arms(0, first), retest=arms(40, second))
+    assert result["tasks"]["math"]["net_loss"] == first + second
+    assert result["decision"] == decision and result["passed"] == (decision == "pass")
+    assert result["paired"]["paired"]["n"] == 80
+
+
+def test_retest_cannot_reuse_items_or_prompts():
+    records = [_record(i) for i in range(40)]
+    for repeat in (records, [_record(i + 40) for i in range(40)]):
+        with pytest.raises(EvalError, match="disjoint"):
+            report.compare(records, records, retest=(repeat, repeat))
+    with pytest.raises(EvalError, match="duplicate"):
+        report.compare(records + records, records)
 
 
 def test_gains_offset_losses():

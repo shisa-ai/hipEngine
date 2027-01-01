@@ -11,7 +11,8 @@ from hipengine.benchmark.evals.types import EvalError
 from hipengine.benchmark.paired_task_eval import compare_task_eval, wilson_interval
 
 KIND = "hipengine_task_evals"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+Records = Iterable[Mapping[str, Any]]
 
 
 def allowed_loss(items: int) -> int:
@@ -45,11 +46,18 @@ def _count(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
             "by_category": {name: {"passed": p, "items": n} for name, (p, n) in sorted(categories.items())}}
 
 
-def compare(candidate: Iterable[Mapping[str, Any]], reference: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Pair two complete runs of identical requests and apply the task limits."""
+def _index(records: Records) -> dict:
+    result = {}
+    for record in records:
+        key = record['task'], record['id']
+        if key in result:
+            raise EvalError(f'duplicate item {key}')
+        result[key] = record
+    return result
 
-    left = {(r["task"], r["id"]): r for r in candidate}
-    right = {(r["task"], r["id"]): r for r in reference}
+
+def _pairs(candidate: Records, reference: Records) -> list[dict]:
+    left, right = _index(candidate), _index(reference)
     if not left or left.keys() != right.keys():
         raise EvalError("the runs do not cover the same items; finish both with the same tasks and limit")
     rows = []
@@ -59,20 +67,48 @@ def compare(candidate: Iterable[Mapping[str, Any]], reference: Iterable[Mapping[
             raise EvalError(f"{key[0]}/{key[1]} has no reply; start that run again to fill the gap")
         if mine["request_sha256"] != other["request_sha256"]:
             raise EvalError(f"{key[0]}/{key[1]} was asked differently in the two runs")
-        rows.append({"id": "/".join(key), "task": key[0],
+        rows.append({"id": "/".join(key), "task": key[0], "request": mine['request_sha256'],
                      **{f"{arm}_{name}": value for arm, record in (("candidate", mine), ("reference", other))
                         for name, value in (("pass", record["verdict"]["passed"]),
                                             ("tokens", record["reply"]["completion_tokens"]),
                                             ("seconds", record["reply"]["seconds"]))}})
-    paired = compare_task_eval(rows, group_by="task")
+    return rows
+
+
+def _loss(rows: list[dict]) -> dict:
+    loss = sum(row['reference_pass'] - row['candidate_pass'] for row in rows)
+    return {'items': len(rows), 'net_loss': loss, 'allowed_loss': allowed_loss(len(rows))}
+
+
+def compare(candidate: Records, reference: Records, *, retest: tuple[Records, Records] | None = None) -> dict[str, Any]:
+    """One new sample may confirm a task loss. Never discard the first sample."""
+
+    first = _pairs(candidate, reference)
+    extra = _pairs(*retest) if retest is not None else []
+    if {r['task'] for r in extra} - {r['task'] for r in first}:
+        raise EvalError('retest contains a task absent from the first run')
+    for field in ('id', 'request'):
+        seen = {row[field] for row in first}
+        for row in extra:
+            if row[field] in seen:
+                raise EvalError('retest requires disjoint item IDs and requests')
+            seen.add(row[field])
+    rows = first + extra
+    paired = compare_task_eval(rows, group_by='task')
     tasks = {}
-    for name, group in paired["by_category"].items():
-        stats = group["paired"]
-        loss = stats["reference_only_pass"] - stats["candidate_only_pass"]
-        tasks[name] = {"items": stats["n"], "net_loss": loss, "allowed_loss": allowed_loss(stats["n"]),
-                       "passed": loss <= allowed_loss(stats["n"])}
+    for name in paired['by_category']:
+        samples = [_loss(group) for sample in (first, extra)
+                   if (group := [row for row in sample if row['task'] == name])]
+        pooled = _loss([row for row in rows if row['task'] == name])
+        decision = 'pass'
+        if pooled['net_loss'] > pooled['allowed_loss']:
+            repeated = len(samples) == 2 and all(s['net_loss'] > s['allowed_loss'] for s in samples)
+            decision = 'fail' if repeated else 'unclear'
+        tasks[name] = {**pooled, 'samples': samples, 'decision': decision, 'passed': decision == 'pass'}
+    decisions = {task['decision'] for task in tasks.values()}
+    decision = next(d for d in ('fail', 'unclear', 'pass') if d in decisions)
     return {"kind": KIND + "_comparison", "schema_version": SCHEMA_VERSION,
-            "passed": all(task["passed"] for task in tasks.values()), "tasks": tasks,
+            "passed": decision == 'pass', 'decision': decision, "tasks": tasks,
             "lost": [r["id"] for r in rows if r["reference_pass"] and not r["candidate_pass"]],
             "gained": [r["id"] for r in rows if r["candidate_pass"] and not r["reference_pass"]],
             "paired": paired}

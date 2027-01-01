@@ -44,8 +44,8 @@ with the documents above, the documents above win. Before trying an
 optimization, search `benchmarks/experiments/` and the frozen ledger
 `benchmarks/EXPERIMENTS.md`, not the worklog. Before resuming a saved search,
 check its source, baseline, metric and guards against the assigned goal and
-current rules. Preserve old results; reconcile stale objectives with the lead
-and rebaseline rather than mixing protocols.
+current rules. Preserve old results. Refresh stale controls and rebaseline
+under the assigned objective, then report. Ask before changing that objective.
 
 ## Decision authority
 
@@ -98,7 +98,7 @@ Each of these names a failure that has happened in this repo.
 
 - Production quality is judged by the operator gate (kernel vs float64
   reference, within its precision class) and the model-quality gate (gold-text
-  NLL and task battery). `strict` is a debugging and bisection oracle, not the
+  NLL and task battery, or the relevant non-text outcome). `strict` is a debugging and bisection oracle, not the
   bar. Across arithmetic variants, output identity, strict-relative KL and
   top-1 are diagnostics. Require output identity only for strict or explicitly
   exact comparisons. Keep same-schedule determinism and ownership checks. See
@@ -202,8 +202,9 @@ requested lines, run its self-check, and run
   Types: `feat`, `fix`, `docs`, `test`, `refactor`, `chore`, `perf`, `port`,
   `kernel`.
 - **No bylines:** no `Co-authored-by`, no agent attribution, no generated-by
-  footers, no session URLs. Enforced by `scripts/check_commit_msg.py`
-  (`python3 scripts/install_commit_msg_hook.py`).
+  footers, no session URLs. Install the local guard once per clone with
+  `python3 scripts/install_commit_msg_hook.py`. Git does not clone hooks;
+  `python3 scripts/check_commit_msg.py <message-file>` also works directly.
 - **Rebased hashes:** run `python3 scripts/commit_refs.py install-hooks` once per
   clone. After a rebase or amend it updates the hashes that benchmarks and docs
   cite. Commit those edits before you push.
