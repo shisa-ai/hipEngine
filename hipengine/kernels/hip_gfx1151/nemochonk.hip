@@ -5902,11 +5902,16 @@ __global__ void __launch_bounds__(256) nemo_join_experts(
   const int64_t base = static_cast<int64_t>(token) * top_k * width;
   bool waits = false;
   for (int s = 0; s < top_k; ++s) waits |= ids[s] < 0;
+  // Only constant indices, so that the sums stay in registers. With scratch
+  // memory the runtime stops the queue before and after every launch.
   float here[4][16];
-  int n = 0;
-  for (int d = t; d < width; d += 256, ++n)
 #pragma unroll
-    for (int s = 0; s < 16; ++s) here[n][s] = s < top_k && ids[s] >= 0 ? accum[base + static_cast<int64_t>(s) * width + d] : 0.0f;
+  for (int n = 0; n < 4; ++n) {
+    const int d = t + n * 256;
+#pragma unroll
+    for (int s = 0; s < 16; ++s)
+      here[n][s] = d < width && s < top_k && ids[s] >= 0 ? accum[base + static_cast<int64_t>(s) * width + d] : 0.0f;
+  }
   if (waits) {
     if (t == 0) {
       // An answer takes well under a millisecond. Give up before the driver would.
@@ -5922,24 +5927,32 @@ __global__ void __launch_bounds__(256) nemo_join_experts(
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const float* sums = reinterpret_cast<const float*>(
         reinterpret_cast<const uint8_t*>(mail + 1) + static_cast<int64_t>(kNemoMailTokens) * width * 2) + base;
-    n = 0;
-    for (int d = t; d < width; d += 256, ++n)
-      for (int s = 0; s < top_k; ++s)
-        if (ids[s] < 0) here[n][s] = sums[static_cast<int64_t>(s) * width + d];
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+      const int d = t + n * 256;
+#pragma unroll
+      for (int s = 0; s < 16; ++s)
+        if (d < width && s < top_k && ids[s] < 0) here[n][s] = sums[static_cast<int64_t>(s) * width + d];
+    }
   }
   float vals[4], squares = 0.0f;
-  n = 0;
-  for (int d = t; d < width; d += 256, ++n) {
+#pragma unroll
+  for (int n = 0; n < 4; ++n) {
     float sum = 0.0f;
-    for (int s = 0; s < top_k; ++s) sum += here[n][s];
+#pragma unroll
+    for (int s = 0; s < 16; ++s)
+      if (s < top_k) sum += here[n][s];
     vals[n] = bf16_round(sum);
   }
-  n = 0;
-  for (int d = t; d < width; d += 256, ++n) squares += vals[n] * vals[n];
+#pragma unroll
+  for (int n = 0; n < 4; ++n)
+    if (t + n * 256 < width) squares += vals[n] * vals[n];
   const float inv = rsqrtf(block_sum(squares, partial) / static_cast<float>(width) + eps);
-  n = 0;
-  for (int d = t; d < width; d += 256, ++n)
-    out[static_cast<int64_t>(token) * width + d] = f32_to_bf16(vals[n] * inv * weight[d]);
+#pragma unroll
+  for (int n = 0; n < 4; ++n) {
+    const int d = t + n * 256;
+    if (d < width) out[static_cast<int64_t>(token) * width + d] = f32_to_bf16(vals[n] * inv * weight[d]);
+  }
 }
 
 // Sums of a prompt's pairs from the CPU, to where the GPU's own are.

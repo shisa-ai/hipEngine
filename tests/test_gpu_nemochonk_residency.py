@@ -297,3 +297,25 @@ def test_shared_and_staged_experts_match_resident(tmp_path, monkeypatch, cpu, le
         assert all((lent > 0) == (rows > 64) for rows, lent, _ in held) and len({lent for _, lent, _ in held}) == 3
     if cpu:
         assert ran[0]['experts'] > 500 and not ran[0]['failures']
+
+
+@pytest.mark.parametrize('arch', ['gfx1100', 'gfx1151'])
+def test_no_kernel_uses_scratch_memory(arch):
+    """The runtime stops the queue around a launch with scratch, for 180 us on a W7900."""
+    from pathlib import Path
+
+    from hipengine.core.pm4 import extract_elf_section, parse_amdgpu_kernels, select_amdgpu_code_object
+    from hipengine.kernels.hip_gfx1151.nemochonk import build_nemochonk_glue
+    from hipengine.kernels.hip_gfx1151.nemochonk_lowp import build_nemochonk_lowp
+
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError:
+        pytest.skip('HIP unavailable')
+    for build in (build_nemochonk_glue, build_nemochonk_lowp):
+        binary = Path(build(arch)._name).read_bytes()
+        image = select_amdgpu_code_object(extract_elf_section(binary, '.hip_fatbin'), arch).image
+        kernels = parse_amdgpu_kernels(image)
+        assert kernels
+        # Nothing launches prefill64 outside of its test.
+        assert {name for name, k in kernels.items() if k.private_segment_size and 'lowp_prefill64' not in name} == set()

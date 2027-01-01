@@ -647,8 +647,9 @@ elementwise/normalization glue.
   Most of the workspace of long prompts lies in slots of the pool, which hold
   experts again while decoding. A prompt empties only the slots it needs. Limited to 12 GiB of experts on a W7900 with a
   PCIe 4.0 x8 link and a Ryzen 9 5950X (23 of 28 banks in RAM, the shape of a
-  24 GB card), four chat prompts decode at 73 to 74 tok/s, and at 95 tok/s with
-  MTP. With every missing expert copied first it was 48.8 and 44.3. Prompts of
+  24 GB card), four chat prompts decode at 86 tok/s, and at 99 tok/s with
+  MTP. With every missing expert copied first it was 48.8 and 44.3. On the whole
+  card, with 13 banks in RAM, they decode at 107 and 141 tok/s. Prompts of
   512, 2048 and 8192 tokens read at 1101, 2338 and 3902 tok/s, before 326, 831
   and 1587, and a chat prompt takes 0.15 s, before 0.64 s. The split between the
   CPU and the link uses costs measured on that host.
