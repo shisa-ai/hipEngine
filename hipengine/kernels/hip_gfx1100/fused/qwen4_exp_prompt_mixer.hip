@@ -83,9 +83,12 @@ __device__ __forceinline__ float4 bf16_values(uint2 u) {
 }
 __device__ __forceinline__ float4 load4(const uint16_t* p) { return bf16_values(*reinterpret_cast<const uint2*>(p)); }
 __device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
-__device__ __forceinline__ void store4(uint16_t* p, float4 v) {
-  *reinterpret_cast<uint2*>(p) =
-      uint2{bf16_bits(v.x) | (bf16_bits(v.y) << 16), bf16_bits(v.z) | (bf16_bits(v.w) << 16)};
+// Stores four values in BF16 and returns them as stored. A norm of those has the same bits whether it is taken in this
+// launch or in one that reads them back, as when a prompt makes room for other requests between two layers.
+__device__ __forceinline__ float4 store4(uint16_t* p, float4 v) {
+  const uint2 words{bf16_bits(v.x) | (bf16_bits(v.y) << 16), bf16_bits(v.z) | (bf16_bits(v.w) << 16)};
+  *reinterpret_cast<uint2*>(p) = words;
+  return bf16_values(words);
 }
 
 __device__ __forceinline__ uint32_t code(float v, float inverse) {
@@ -164,7 +167,7 @@ __launch_bounds__(2 * kThreads) __global__ void combine_kernel(
         const float4 b = load4(block + static_cast<int64_t>(t) * hidden + (e - s * hidden));
         const float w = weight[s];
         v[c] = float4{v[c].x + b.x * w, v[c].y + b.y * w, v[c].z + b.z * w, v[c].w + b.w * w};
-        if (residual != nullptr) store4(to + e, v[c]);
+        if (residual != nullptr) v[c] = store4(to + e, v[c]);
       }
       const float square = v[c].x * v[c].x + v[c].y * v[c].y + v[c].z * v[c].z + v[c].w * v[c].w;
 #pragma unroll
@@ -301,7 +304,7 @@ __launch_bounds__(2 * kThreads) __global__ void settle_kernel(
         float4 r = bf16_values(words[s]);
         if constexpr (kPrior) add4(r, prior_weight[s], held);
         add4(r, weight[s], b);
-        store4(to + s * hidden + i, r);
+        r = store4(to + s * hidden + i, r);
         v[s][c] = r;
         squares[s] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
       }

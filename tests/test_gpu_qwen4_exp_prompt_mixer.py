@@ -14,6 +14,11 @@ from tests.test_gpu_qwen4_exp_mixer import _weights
 pytestmark = pytest.mark.skipif(not _has_gpu(), reason="HIP runtime not available")
 SHAPES = ((2048, 256), (2560, 320))
 MOST = 1_200
+STORED_INJECT = 3e-5  # A few sums of a stored residual lie so near the middle that FP32 and float64 round them apart.
+
+
+def _stored(values):
+    return _from_bf16_bits(_to_bf16_bits(values.astype(np.float32))).astype(np.float64)
 
 
 class Case:
@@ -83,13 +88,17 @@ class Case:
                 free(buffer, runtime=self.runtime)
             del self.buffers[kept:]
 
-    def exact(self, rows, block):
+    def exact(self, rows, block, *, hold=False):
+        """In float64, but for the BF16 of a residual that is stored: what follows reads that."""
+
         gamma, down, up, inject = self.exact_weights
         residual = _from_bf16_bits(self.source[:rows]).astype(np.float64)
         if block:
             added = self.added[:rows]
             seen = (_from_bf16_bits(_to_bf16_bits(added)) if block == "bf16" else added).astype(np.float64)
             residual = residual + (2 / (1 + np.exp(-self.logits[:rows].astype(np.float64) / 4)))[..., None] * seen[:, None]
+            if not hold:
+                residual = _stored(residual)
         norm = residual / np.sqrt((residual**2).mean(-1, keepdims=True) + 1e-6) * gamma
         x = norm.reshape(rows, self.width)
         quarter = x @ down.T / 4
@@ -113,7 +122,7 @@ def _error(got, exact):
 @pytest.mark.parametrize("block", [None, "f32", "bf16"])
 def test_the_mixer_matches_float64(case, block):
     got, exact = case.run(MOST, block), case.exact(MOST, block)
-    bounds = {"norm": 4e-4, "inject": 2e-6, "low": 6e-3, "mixed": 3e-3}  # The codes have eight bits.
+    bounds = {"norm": 4e-4, "inject": STORED_INJECT if block else 2e-6, "low": 6e-3, "mixed": 3e-3}  # Eight-bit codes.
     errors = {name: _error(got[name].astype(np.float64), exact[name]) for name in bounds}
     assert all(errors[name] < bounds[name] for name in bounds), errors
 
@@ -169,7 +178,8 @@ def _settle(case, rows, *, prior=True, experts=True, norm=True, stride=0, seed=5
     exact = _from_bf16_bits(source).astype(np.float64) + weight(ends) * block[:, None]
     if prior:
         exact = exact + weight(logits) * held[:, None]
-    normed = (exact / np.sqrt((exact**2).mean(-1, keepdims=True) + 1e-6) * gamma).reshape(rows, case.width)
+    kept = _stored(exact)
+    normed = (kept / np.sqrt((kept**2).mean(-1, keepdims=True) + 1e-6) * gamma).reshape(rows, case.width)
     return got, {"residual": exact.reshape(rows, case.width), "norm": normed, "inject": normed @ inject.astype(np.float64).T}
 
 
@@ -179,7 +189,7 @@ def test_the_write_that_ends_a_layer_matches_float64(case, prior, experts):
     got, exact = _settle(case, 336, prior=prior, experts=experts, stride=case.hidden + 64 * prior)
     assert _error(_from_bf16_bits(got["residual"]), exact["residual"]) < 2.5e-3  # BF16 keeps eight bits.
     assert _error(got["norm"].astype(np.float64), exact["norm"]) < 4e-4
-    assert _error(got["inject"], exact["inject"]) < 2e-6
+    assert _error(got["inject"], exact["inject"]) < STORED_INJECT
     codes = got["codes"].reshape(21, -1, 576)
     scale = codes[..., 512:].copy().view(np.float32)  # [tiles][blocks][16]
     values = codes[..., :512].reshape(21, -1, 2, 16, 16).transpose(0, 3, 1, 2, 4).reshape(336, -1, 32).view(np.int8)
@@ -192,9 +202,21 @@ def test_the_write_that_ends_a_layer_matches_float64(case, prior, experts):
     np.testing.assert_array_equal(alone["residual"], got["residual"])
 
 
-def test_a_held_write_gives_the_same_norm_and_leaves_the_residual(case):
-    stored = case.run(300, "f32")
-    held = case.run(300, "f32", hold=True)
-    assert not held.pop("residual").any()
-    for name, values in held.items():
-        np.testing.assert_array_equal(values, stored[name], err_msg=name)
+def test_a_held_write_gives_the_norm_and_leaves_the_residual(case):
+    held, exact = case.run(300, "f32", hold=True), case.exact(300, "f32", hold=True)
+    assert not held["residual"].any()
+    for name, bound in {"norm": 4e-4, "inject": 2e-6, "low": 6e-3, "mixed": 3e-3}.items():
+        assert _error(held[name].astype(np.float64), exact[name]) < bound, name
+
+
+def test_a_write_has_the_same_norm_as_a_read_of_what_it_stored(case):
+    """So that a prompt gets the same bits whether or not others run between two of its layers."""
+
+    fused = case.run(200, "bf16")
+    source, case.source = case.source, np.concatenate([fused["residual"].reshape(200, 4, -1), case.source[200:]])
+    try:
+        alone = case.run(200, None)
+    finally:
+        case.source = source
+    for name in ("norm", "low", "inject", "mixed"):
+        np.testing.assert_array_equal(fused[name], alone[name], err_msg=name)
