@@ -1390,12 +1390,15 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         worst = 0.0
         for turn in range(6):
             before = [_live_state(checked, slot) for slot in range(3)]
+            captured = checked.graph_stats["capture"]
             # Slot 0 has a single row, which advances in the pass. Only drafts can be taken back.
             checked.check([(slot, owners[0][slot], [5] * widths[slot]) for slot in order if widths[slot] > 1])
             checked.discard_check()
             result = checked.check(
                 [(slot, owners[0][slot], texts[slot][at[slot]:at[slot] + widths[slot]]) for slot in order],
                 capture_logits=True, capture_hidden=True)
+            # The width of a check changes nearly every time, so capturing graphs for it only costs time.
+            assert checked.graph_stats["capture"] == captured
             after = [_live_state(checked, slot) for slot in range(3)]
             assert after[1:] == before[1:] and after[0] != before[0]
             assert result.hidden.shape == (8, checked.config.residual_width) and np.isfinite(result.hidden).all()
@@ -1416,6 +1419,7 @@ def test_a_check_of_several_requests_matches_single_steps(two_qsa_model, graph_s
         tokens = [texts[slot][at[slot]] for slot in range(3)]
         left = checked.step(tokens, slots=[0, 1, 2], owners=owners[0])
         right = stepped.step(tokens, slots=[0, 1, 2], owners=owners[1])
+        assert (checked.graph_stats["capture"] > 0) == graph_segments
         after = _max_abs(left.logits, right.logits)
         print(f"check vs steps: {worst:.3e}, step after the commits: {after:.3e}")
         assert worst <= LOGIT_ATOL and after <= LOGIT_ATOL

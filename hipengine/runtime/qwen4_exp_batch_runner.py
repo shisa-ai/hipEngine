@@ -1555,8 +1555,9 @@ class Qwen4ExpGGUFBatchRunner:
     def _segments(self) -> MoeGraphCache | None:
         """The layer graphs for passes that are not recorded, where no recordings take over.
 
-        To capture them takes 50 to 150 ms at the first pass of each width, and with the kernels of today a pass from
-        them is no faster than its single launches. Widths that come often are recorded whole.
+        To capture them takes 50 to 150 ms at the first pass of each width with Qwen4-35B, where a pass from them is no
+        faster than its single launches and widths that come often are recorded whole. Plain steps of Flash-Next, which
+        has no recordings, are 3 to 9% faster with them.
         """
 
         return self._graphs if getattr(self, "_step_replay", None) is None else None
@@ -2481,7 +2482,9 @@ class Qwen4ExpGGUFBatchRunner:
             if key is not None and replay.often(key):
                 self._replay_rows(plan, key, replay)
             else:
-                self._execute_layers(rows, 0, self._segments, checking=bool(plan.requests))
+                # A check has another width nearly every time, and to capture its graphs takes longer than several checks.
+                checking = bool(plan.requests)
+                self._execute_layers(rows, 0, None if checking else self._segments, checking=checking)
         else:
             def execute(stream: int) -> int:
                 if tabled:
