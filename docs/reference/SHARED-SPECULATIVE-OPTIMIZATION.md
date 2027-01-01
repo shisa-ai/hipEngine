@@ -129,12 +129,14 @@ unused rollback record.
   in a clean checkout before the public check. The second command reads the
   first command's plain decoding results, not the historical ten-prompt run.
   Both checks report exact token differences. The category benchmark can
-  write its result and still exit nonzero if DFlash and plain decoding
-  produce different tokens.
+  write its result and still exit nonzero on a mismatch. Exit 0 means the
+  paired checks passed. Inspect `timing_gate` for the timing result. Neither
+  command independently qualifies the target or issues a speed claim.
 
   ```sh
-  uv run python scripts/laguna_dflash_category_bench.py "$HIPENGINE_TEST_LAGUNA_GGUF" "$HIPENGINE_TEST_LAGUNA_DRAFTER" --backend hip_gfx1151 --direct-gguf --quant-label Q4_K_M
-  uv run python scripts/laguna_dflash_public_gate.py "$HIPENGINE_TEST_LAGUNA_GGUF" "$HIPENGINE_TEST_LAGUNA_DRAFTER" --backend hip_gfx1151
+  OUT=$(mktemp -d)
+  uv run python scripts/laguna_dflash_category_bench.py "$HIPENGINE_TEST_LAGUNA_GGUF" "$HIPENGINE_TEST_LAGUNA_DRAFTER" --backend hip_gfx1151 --direct-gguf --quant-label Q4_K_M --output "$OUT/category.json"
+  uv run python scripts/laguna_dflash_public_gate.py "$HIPENGINE_TEST_LAGUNA_GGUF" "$HIPENGINE_TEST_LAGUNA_DRAFTER" --backend hip_gfx1151 --ar-oracle "$OUT/category.json" --output "$OUT/public.json"
   ```
 
 - The GGUF MoE context repair now passes 22 greedy and four sampled public calls,

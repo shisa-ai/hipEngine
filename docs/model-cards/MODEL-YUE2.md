@@ -325,19 +325,22 @@ working safetensors baseline rather than blocking the first correctness gate.
 
 ## Correctness and evidence gates
 
-[EXECUTION-PROFILES.md](EXECUTION-PROFILES.md) governs promotion. Control,
-ownership, masking, token mapping, and request isolation are exact in every
-profile. Strict arithmetic is a diagnostic oracle/fallback; non-bit-identical
-candidates are evaluated under calibrated production numerical **and task**
-gates, not automatically discarded or silently excused.
+[Execution profiles](../EXECUTION-PROFILES.md#4-the-production-quality-gate)
+governs promotion. Control, ownership, masking, token mapping and request
+isolation are exact in every profile. Check operators against their declared
+arithmetic. Use `strict` for diagnosis and fallback.
 
-Before tuning, freeze YuE2-specific numerical thresholds and task margins using
-reference repeatability, BF16-relative calibration, and separate calibration
-inputs. Record mean/p95/p99/max KL and top-1 by phase/category/shape/transition
-for logits; choose appropriate norm/max/RMS and spectral/time-domain metrics for
-velocity, latent, and PCM tensors. KL/top-1 alone cannot certify audio. Do not
-invent a “passing” audio threshold after seeing a candidate fail. Until these
-thresholds exist, production promotion is blocked, not granted by a smoke test.
+`scripts/yue2_ar_replay.py` reports logit drift on a fixed history. Exit 3
+means a completed screen, not a quality pass. An invalid capture or a
+mismatch on a requested repeat fails. Record KL and top-1 by phase and
+category to locate changes, not to decide whether the audio is acceptable.
+
+Before comparing candidates for promotion, fix the held-out cases, scoring
+method and margins using separate calibration inputs. Measure the generated
+audio, including lyric fidelity, natural completion and audible defects.
+Use norm, RMS, spectral and time-domain errors to diagnose changes in
+velocity, latents and PCM. Until the held-out comparison is available, keep
+promotion pending without blocking investigation.
 The shootout's max-absolute .0625 / RMS .002 / 100% per-comparison greedy limits
 are historical CUDA diagnostics, not an automatic HIP production contract.
 

@@ -246,7 +246,7 @@ Loom's own depth-one run changed streamed reasoning on four of six paired prompt
 
 ### 8. Make the qualified plan the default
 
-An omitted profile is `production` on both backends since 2026-11-26. The plan registers for `hip_gfx1100` at `cd3b3d69c` and for `hip_gfx1151` at `f74d87751`, `strict` stays registered, and the `production` candidate passes the gate on the [W7900](../../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-production.json) and on the [Strix Halo](../../benchmarks/results/2026-11-25-strixhalo-inkling2-mini-gguf-profile-gate-production.json) ([Execution Profiles §2.16](../archive/EXECUTION-PROFILES-2026-12.md#216-inkling-2-mini-gguf-production-plan-2026-11-26), [entry](../../worklog/entries/20261125T162855.047749Z-lhl-inkling2-mini-b80b61.md)). `fast` stays opt-in and is never a default: its Q8-dot decode experts fail the code scope on both backends. The three route flags remain as rollback levers (`docs/REFACTOR.md` R0531 to R0533). A result that needs `--execution-profile fast` is still not shipped.
+An omitted profile is `production` on both backends since 2026-11-26. The plan registers for `hip_gfx1100` at `cd3b3d69c` and for `hip_gfx1151` at `f74d87751`, `strict` stays registered, and the `production` candidate passes the gate on the [W7900](../../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-production.json) and on the [Strix Halo](../../benchmarks/results/2026-11-25-strixhalo-inkling2-mini-gguf-profile-gate-production.json) ([Execution Profiles §2.16](../archive/EXECUTION-PROFILES-2026-12.md#216-inkling-2-mini-gguf-production-plan-2026-11-26), [entry](../../worklog/entries/20261125T162855.047749Z-lhl-inkling2-mini-b80b61.md)). `fast` remains opt-in. Its Q8-dot plans missed the **retired** code-category limits on both backends. That does not establish a task regression or settle whether Q8-dot improves today's production route. See the [retest plan](OPTIMIZATION-FREEDOM.md#retest-queue). The three route flags remain as rollback levers (`docs/REFACTOR.md` R0531 to R0533). A result that needs `--execution-profile fast` is still not shipped.
 
 ## Commands and decision rules
 
@@ -273,13 +273,13 @@ python3 scripts/check_lineage.py --kind kernel --diff stat
 # Product surface: one served request three times and four together, with the profile the server resolved.
 .venv/bin/python scripts/inkling2_serve_check.py "$MODEL" --backend "$BACKEND" --output "$OUT/serve.json"
 
-# Paired decode arms, each an environment: five pairs in each order, one JSON artifact with the decision.
+# These pairs compare route settings within fast, not fast against production.
 PYTHONPATH=. .venv/bin/python scripts/inkling2_decode_pairs.py run "$MODEL" --backend "$BACKEND" --execution-profile fast --quant UD-Q4_K_M --arms default routes resident graph --pairs 5 --reps 3 --output "$OUT/pairs.json"
 
 # Diagnostic screen (exit 3): 672 teacher-forced decode rows and every prefill block end
 # on 25 prompts in nine categories. Checks schedule-derived controls, three bit-stable repeats, a reversed-order replay in a
 # fresh process, public-route parity and the paired known-answer check. Candidates: production, fast, fast_resident, fast_graph.
-PYTHONPATH=. .venv/bin/python scripts/inkling2_profile_gate.py "$MODEL" --backend "$BACKEND" --candidate production --json "$OUT/gate-production.json"
+PYTHONPATH=. .venv/bin/python scripts/inkling2_profile_gate.py "$MODEL" --backend "$BACKEND" --candidate production --json "$OUT/gate-production.json" || test "$?" -eq 3
 
 # Profile decode only. Warm outside the profiler, including both shapes; never time JIT compilation.
 hipcc --version > "$OUT/compiler.txt"

@@ -28,6 +28,13 @@ A compact JSON artifact under `benchmarks/results/` with:
 - results with units (prefill tok/s, decode tok/s, peak GiB);
 - output sanity: finite logits, and greedy output reproduced across repeats.
 
+A valid capture can still time an incorrect implementation. Finite outputs,
+repeatability and agreement between two schedules cannot rule out a shared
+bug. Keep the timings for investigation. For changed arithmetic, link the
+[quality evidence](EXECUTION-PROFILES.md#4-the-production-quality-gate) for
+the measured plan before claiming a production speedup. Do not use a KL or
+top-1 cutoff to discard the run or to authorize the claim.
+
 The shared provenance collector (`hipengine_artifact_provenance`) fills most of
 this. Two hosts of the same architecture are independent: never present their
 rates as before → after unless one same-host protocol measured both.

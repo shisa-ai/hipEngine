@@ -75,7 +75,7 @@ def _prefill_loop_defaults(width):
 
 
 # The dense Q8_0 projections of a prompt block. `fast` reads them through the tile with one F16
-# product per operand. That tile failed the production gate's long-context median (worklog
+# product per operand. That tile missed the retired long-context median KL limit (worklog
 # 20261126T173747.968486Z-lhl-inkling2-mini-81272f.md), so `production` reads them through the tile
 # that adds a residual F16 part to each operand, at 7e-6 of the RMS against its 2.9e-4 and 1.2 to
 # 2.2 times its time (worklog

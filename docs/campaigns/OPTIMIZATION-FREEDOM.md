@@ -69,12 +69,17 @@ BF16 KV and warmed resident weights. Exclude setup from both arms, record
 actual dispatch and time to first token, and recheck the public path.
 The older `laguna_prefill_profile.py` labels its input Q4_K_M, so do not use
 that label for the W7900 file. The [matched trace](../archive/LAGUNA-PARITY-STATUS.md#remaining-leverage-ranked)
-gives the starting order below. Rerank if today's trace differs.
+ranks Q5_K first by excess time. If the trace still looks similar, start with
+**H3 IQ3/IQ4**, then H1 Q5_K. The July comparisons showed smaller peak drift
+for H3 (maximum KL 0.373028 versus 4.162014 for H1), and keeping IQ4 exact
+left the H3 maximum at 0.372917. That gives us an IQ3-only experiment to
+check first. Drift helps choose where to investigate. It does not predict a
+quality pass. Rerank if today's trace differs.
 
 | Candidate and July packet | July natural-prompt prefill, control → candidate (tok/s) | August H8B excess kernel time vs llama.cpp | First check |
 | --- | ---: | ---: | --- |
-| [H1 Q5_K × Q8_1 matrix multiply](../../benchmarks/results/2026-07-29-gfx1100-laguna-q2-xl-q5-k-source-mmq-rejected.json) | 151.252 → 203.862 | 172.115 ms | Include activation packing and reuse across all eight roles. Test the declared activation quantization against the matching reference. |
 | [H3 IQ3/IQ4 selected down](../../benchmarks/results/2026-07-29-gfx1100-laguna-q2-xl-iq3-iq4-source-mmq-rejected.json) | 152.276 → 181.556 | 119.303 ms | Include the actual routed experts. Isolate IQ3 by leaving IQ4 exact. |
+| [H1 Q5_K × Q8_1 matrix multiply](../../benchmarks/results/2026-07-29-gfx1100-laguna-q2-xl-q5-k-source-mmq-rejected.json) | 151.252 → 203.862 | 172.115 ms | Include activation packing and reuse across all eight roles. Test the declared activation quantization against the matching reference. |
 | [H2 full-tile attention](../../benchmarks/results/2026-07-29-gfx1100-laguna-q2-xl-source-flash-attention-rejected.json) | 152.087 → 156.219 | 93.837 ms | Use the finite whole-tile implementation, not the nonfinite stream trial. Check global and sliding-window layers with live KV spans. |
 | [H4 Q6_K F16 + rocBLAS](../../benchmarks/results/2026-07-30-gfx1100-laguna-q2-xl-q6-k-f16-rocblas-rejected.json) | 151.784 → 158.205 | 58.652 ms | Include dequantization, all six shapes, workspace peak and release. |
 
@@ -87,6 +92,23 @@ Do not infer quality from the old 576-row comparisons or sum the gains.
 
 Other candidates to check against today's selected routes:
 
+- **Qwen3.6-35B-A3B `UD-Q3_K_M`:** retry the original 16-lane
+  [Q8 reduction](../ROOFLINE.md#1213-q8-decode-faster-kernels-with-a-different-reduction-order).
+  The RX 7900 XTX result was a 34–55% reduction in three kernel times, not
+  a measured decode gain. The exact-order rewrite was slower on all three.
+  Check the original arithmetic and investigate the logit changes before
+  making a request-level claim.
+- **Inkling 2 Mini `UD-Q4_K_M`:** the [W7900 fast run](../../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-fast.json)
+  recorded code-category p90 KL 0.02982 versus the old 0.020 limit. All
+  non-drift checks passed. Compare today's `production` against a candidate
+  changing only the Q8-dot experts. Keep graph replay, KV, attention and
+  prompt processing matched. Plain `fast` also changes those settings.
+  `inkling2_decode_pairs.py run ... --execution-profile fast` compares route flags
+  within one profile, not the two plans. Use the [Inkling commands](INKLING2-MINI-GGUF-EXECUTION.md#commands-and-decision-rules)
+  for the control, then alternate `inkling2_decode_bench.py` runs in separate
+  processes at 47/575/2,057 input tokens and 128 outputs. Confirm the actual
+  experts, compare public requests, then check gold texts and tasks including
+  code. No direct win against current production has been established.
 - **Qwen4Exp on gfx1151:** the [layer-2 grouped Q5_K trial](../../worklog/entries/20260831T060658.393488Z-lhl-qwen4exp-p1-layer2-reopened-535dc2.md)
   won all 20 p512 pairs. The [old transition KL miss](../../worklog/entries/20260831T065604.250278Z-lhl-qwen4exp-layer2-profile-rejected-e7b66c.md)
   warrants a model check, not a ban. Confirm this is not already the selected implementation.
@@ -199,6 +221,23 @@ still checks v1 artifacts under their own rules. Use `--exact` for Gemma
 self-comparison. Qwen long-context retrieval and repeated-state checks still
 bind even when the round-off comparison differs.
 
+### Screens outside the original inventory
+
+Searching only for `hard_gates_passed` missed separate decisions in JSON and
+CLI exit codes. Check the caller and the final artifact, not just the function
+that computes drift.
+
+- `inkling2_profile_gate.py` and `yue2_ar_replay.py` exit 3 on a completed
+  screen. Both set `diagnostic_only: true` and `promotion_qualified: false`.
+  A missing or invalid capture still fails. Check Inkling's control, isolation,
+  repeat, route and known-answer results. For YuE2, check whether a repeat was
+  requested and use [held-out audio outcomes](../model-cards/MODEL-YUE2.md#correctness-and-evidence-gates)
+  for quality.
+- Gemma and PARO reports retain historical drift numbers for comparison.
+  They do not certify a plan. For WMMA and integer projections, compare the
+  actual operator output with a reference using the same operands and final
+  conversion. Keep exact layout, route and repeat checks separate from drift.
+
 ### Laguna reruns and older comparison tools
 
 For a [Laguna retest](#retest-queue), pass a fresh `--output` path. The
@@ -211,6 +250,7 @@ the old gfx1151 Q4_K_M setup is not the W7900 `UD-Q2_K_XL` control.
 | Can we use the capture? | `laguna_target_ar_bench.py` checks the Poolside distribution against its own first token and requires finite, matching vocabulary shapes. The candidate may rank another token first. Chunk prefill, grouped down and DFlash consume `capture_valid`, not the old agreement threshold. |
 | Did the operator compute the intended result? | `laguna_f16_wmma_screen.py` and `laguna_root_probe.py` compare against float64 products. The root probe also checks the device argmax against its own logits. A shape or operator check cannot qualify a model. |
 | Did the comparison meet its stated contract? | `laguna_grouped_down_category_bench.py` requires the matching shape evidence where applicable, valid teacher rows and deterministic repeats. Exact modes still require identical output. `laguna_matrix_chunk_bench.py` reports drift separately from its exact output, state, routing, cleanup and timing checks. A failed exact comparison is not a verdict on different arithmetic. |
+| Did timing justify a claim? | No. Target AR, chunk prefill, grouped down, matrix chunk and DFlash category runs return `timing_screen` or `failed_screen`. Even exit 0 has `diagnostic_only: true`, `performance_claim: false` and `promotion_qualified: false`. Inspect `timing_gate` separately where present. DFlash can pass the paired comparison and miss its speed target. The chunk regression uses two arms that agree despite a wrong top token and KL 54 against the teacher. |
 | Can we publish or promote? | No Laguna screen grants promotion. `laguna_prefill_production_publication.py` only reconstructs the schema-1 gfx1151 comparison, including its rejected matrix run. Exit 3 means historical reproduction. It rejects schema-2 category screens and never issues a new speed claim. Use [benchmark policy](../BENCHMARK.md) for new measurements and [execution profiles §4](../EXECUTION-PROFILES.md#4-the-production-quality-gate) for promotion. |
 
 **Other historical comparisons.** The llama.cpp C++ matched-context tool and
