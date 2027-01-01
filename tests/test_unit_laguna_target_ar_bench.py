@@ -303,6 +303,14 @@ def test_target_ar_f16_strategy_cli_and_run_scope_restore_on_failure(monkeypatch
     assert benchmark.current_f16_prefill_strategy() == "auto"
 
 
+@pytest.mark.parametrize('passed', [True, False])
+def test_timing_screen_never_grants_a_claim(passed):
+    result = benchmark._timing_screen(passed)
+    assert result['pass'] is passed and result['diagnostic_only']
+    assert result['performance_claim'] is result['promotion_qualified'] is False
+    assert result['status'] == ('timing_screen' if passed else 'failed_screen')
+
+
 def test_promotion_gate_is_fail_closed_per_category() -> None:
     aggregate = {
         "bulk_vs_serial": {

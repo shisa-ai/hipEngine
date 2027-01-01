@@ -564,6 +564,17 @@ def _category_aggregate(
     return categories
 
 
+def _timing_screen(passed: bool) -> dict[str, Any]:
+    """Paired schedules can share a bug. These screens do not independently check the plan."""
+    return {
+        "status": "timing_screen" if passed else "failed_screen",
+        "pass": passed,
+        "diagnostic_only": True,
+        "performance_claim": False,
+        "promotion_qualified": False,
+    }
+
+
 def _promotion_gate(
     aggregate: dict[str, Any],
     categories: dict[str, Any],
@@ -804,7 +815,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         and len(prompts) == EXPECTED_PROMPT_COUNT
         and {prompt["category"] for prompt in prompts} == EXPECTED_CATEGORIES
     )
-    claim = bool(passed and promotion["pass"] and protocol_eligible)
+    timing_passed = bool(passed and promotion["pass"] and protocol_eligible)
     gpu_free_after, gpu_total_after = runtime.mem_get_info()
     if gpu_total_after != gpu_total_bytes:
         raise RuntimeError("HIP total memory changed during Laguna target benchmark")
@@ -819,14 +830,12 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         else None
     )
     return {
-        "schema": 1,
+        "schema": 2,
         "created_at": created_at,
         "kind": "hipengine_laguna_target_ar_category_benchmark",
-        "status": "retained" if claim else ("accepted_correctness" if passed else "rejected"),
-        "promotion_qualified": False,
-        "pass": passed,
-        "performance_claim": claim,
-        "performance_claim_scope": (
+        **_timing_screen(passed),
+        "timing_criteria_met": timing_passed,
+        "timing_scope": (
             "target-only c=1 greedy AR; canonical 18-prompt train+heldout four-category suite; "
             f"output horizons {list(horizons)}; model load excluded"
         ),
@@ -911,7 +920,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             },
             "tracked_returned_to_baseline": recovered,
         },
-        "promotion_gate": promotion,
+        "timing_gate": promotion,
         "aggregate": aggregate,
         "categories": categories,
         "prompt_runs": rows,

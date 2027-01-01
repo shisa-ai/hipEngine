@@ -38,6 +38,7 @@ from scripts.laguna_target_ar_bench import (
     _repo_state,
     _run_target,
     _sha256_bytes,
+    _timing_screen,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -377,14 +378,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     prompt_payload = args.prompts.read_bytes()
     passed = bool(promotion["pass"])
     return {
-        "schema": 1,
+        "schema": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": "hipengine_laguna_prefill_lpf4_chunk_ab",
-        "status": "retained" if passed else "rejected",
-        "pass": passed,
-        "performance_claim": passed,
-        "promotion_qualified": False,
-        "performance_claim_scope": (
+        **_timing_screen(passed),
+        "timing_scope": (
             "same-session Laguna chunk-64 versus chunk-128 target AR over all canonical categories; "
             "LPF-1 tiled F16 default active; model load excluded"
         ),
@@ -425,7 +423,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "tracked_returned_to_baseline": recovered,
         },
         "aggregate": aggregate,
-        "promotion": promotion,
+        "timing_gate": promotion,
         "memory": {
             "tracked_before": tracked_before,
             "tracked_after": tracked_after,

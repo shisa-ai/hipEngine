@@ -41,6 +41,7 @@ from scripts.laguna_target_ar_bench import (
     _repo_state,
     _sha256_bytes,
     _sha256_json,
+    _timing_screen,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1031,13 +1032,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         row.pop("_logits")
     manifest_path = args.repacked_cache / "manifest.json"
     return {
-        "schema": 1,
+        "schema": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": "hipengine_laguna_ar_o3_matrix_chunk_screen",
-        "promotion_qualified": False,
-        "status": "retained_candidate" if decision["pass"] else "measured_rejected",
-        "pass": bool(decision["pass"]),
-        "performance_claim": bool(decision["pass"]),
+        **_timing_screen(bool(decision["pass"])),
         "scope": (
             "Laguna prefill-only "
             + "/".join(f"M{value}" for value in matrix_rows)
@@ -1118,7 +1116,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "limitations": [
             "Shape-policy screen uses one deterministic canonical-prompt-derived long token stream.",
             "The canonical prompt suite supplies a deterministic token stream extended to each requested length.",
-            "No package default changes until the clean screen and required rollup are retained.",
+            "A timing screen cannot qualify a production default or a performance claim.",
         ],
     }
 

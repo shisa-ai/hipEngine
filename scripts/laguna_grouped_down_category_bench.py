@@ -53,6 +53,7 @@ from scripts.laguna_target_ar_bench import (
     _repo_state,
     _session,
     _sha256_bytes,
+    _timing_screen,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1252,15 +1253,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "schema": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "kind": f"hipengine_laguna_prefill_{comparison.name}_category",
-        "status": "category_screen" if passed else "rejected_category_gate",
-        "promotion_qualified": False,
-        "pass": passed,
-        "performance_claim": bool(passed and comparison.require_positive_wall),
-        "performance_claim_scope": (
+        **_timing_screen(passed),
+        "timing_scope": (
             f"same-owner Laguna {comparison.modes[0]} versus {comparison.modes[1]} "
             "over all ten canonical category prompts at h16/h32; model load excluded; "
             + (
-                "retained full-model performance gate"
+                "full-model timing comparison"
                 if comparison.require_positive_wall
                 else (
                     "cumulative quality ledger; performance is reported but not gated"
@@ -1321,7 +1319,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "tracked_returned_to_baseline": recovered,
         },
         "aggregate": aggregate,
-        "promotion": promotion,
+        "timing_gate": promotion,
         "memory": {
             "tracked_before": tracked_before,
             "tracked_after": tracked_after,
