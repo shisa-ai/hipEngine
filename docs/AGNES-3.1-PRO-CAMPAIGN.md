@@ -43,6 +43,9 @@ Checked 2027-01-02 by reading sources and cards; nothing here was run locally. A
 | [ExLlamaV3](https://github.com/turboderp-org/exllamav3) (`a7c9ade`) | MIT, RDNA Wave32 | Offline converter and reference output. Knows `qwen4_exp`, including the n-gram table, but not the Agnes architecture name, so the config needs the usual alias. Its INT8 expert path is off by default on gfx11. |
 | [Kyojin](https://github.com/Yamz-Labs/kyojin) (`67ebfa2`) | MIT, gfx1151 | Second HIP EXL3 implementation with a Flash-Next path. README does not mention Agnes. |
 | [strix-trellis](https://github.com/hyukudan/strix-trellis) (`a34516b`) | Apache-2.0, gfx1151 | Hadamard, decode and 1–8 row kernels with a CPU reference. Routed-expert paths are tested as operators only. |
+| [Caldera](https://github.com/yassinsolim/caldera/blob/c969038794367217e98ce8b35bef250e45bd5055/src/kernels/cuda/exl3_kernels.cu) (`c969038`) | MIT, gfx1151 and other Radeons | HIP routed-expert kernels for EXL3, with a split for our 640-wide experts and Strix Halo measurements. Read beside Crucible before an EXL3 port: fusing the following stages into its multi-row expert kernel cost 3% on Strix Halo in one drafting test. |
+| [NemoChonk FITQ 2.0 engine](https://github.com/BeebroxAI/nemochonk-engine-fitq2) (`3aca890`) | Apache-2.0, gfx1201 and gfx1151 | HIP routed experts for FITQ 2.0 with a Strix Halo version, beside EXL3 ones. Reports 67.3 against 62.6 tok/s for one chat on two R9700 and Strix Halo, in separate sessions. First source if we choose FITQ. |
+| [FITQ 2.0 converter](https://github.com/Morrowmake/fitq) (`9468988`) | Apache-2.0, RDNA3 and RDNA4 | Knows `qwen4_exp`, but the Agnes config says `agnes_pro`, so it needs an alias. Its handling of repeated blocks is unchecked. |
 | [radiance-ktq](https://codeberg.org/keptn42/radiance-ktq) | Apache-2.0, gfx12 only | Refuses to load on gfx11. Read for sharing one input rotation across experts. |
 
 Gufo's Flash-Next kernels stay approved for porting; its releases up to v0.46.0 do not mention Agnes.
@@ -55,7 +58,7 @@ Gufo's Flash-Next kernels stay approved for porting; its releases up to v0.46.0 
 | [FiskQ GGUF](https://huggingface.co/0xref/Agnes-3.1-Pro-FiskQ-GGUF) (`d08a90c`) | IQ4_XS gate/up, IQ4_NL down | Error-feedback rounding in stock GGUF types, 82.4 GB without a table. Shows how far rounding alone goes. |
 | [d0p3 EXL3](https://huggingface.co/d0p3/Agnes-3.1-Pro-EXL3-z256-Basalt) (`1c92efc`) | EXL3 `mul1` at 3.0–4.0 bpw, 3.48 average | The only published Agnes EXL3 we found. Would save a conversion, but the experts sit in a `.basalt` container for a CUDA engine and need an extractor. |
 
-**Shortcuts worth taking:** start importance weighting from a published matrix, then replace it with our own pooled statistics. Use one existing GGUF to bring up loading before our converter is finished. Downloads are on request only.
+**Shortcuts worth taking:** start importance weighting from a published matrix, then replace it with our own pooled statistics. zephel01's is already downloaded. Use one existing GGUF to bring up loading before our converter is finished. Other downloads are on request only.
 
 ## Choose the expert format
 
@@ -66,12 +69,12 @@ Every format with 128-value groups fits both expert widths, 640 and 2,560. K-qua
 | Q4_K + Q5_1 | 5.00 | 70.3 | 1.72 GB, 7.4 ms | None; tuned for Flash-Next |
 | IQ4_XS + IQ4_NL | 4.33 | 60.9 | 1.49 GB, 6.4 ms | Routed-expert kernel for IQ4_NL |
 | Rotated INT4 | 4.08 | 57.4 | 1.40 GB, 6.1 ms | New format; extend our [Hadamard staging](../hipengine/kernels/hip_gfx1151/ternary_g128.hip) |
-| EXL3 | 4.00 | 56.2 | 1.38 GB, 5.9 ms | New format; see [trellis plan](reference/TRELLIS.md) |
-| EXL3 | 3.50 | 49.2 | 1.20 GB, 5.2 ms | Same as above |
+| EXL3 or FITQ 2.0 | 4.00 | 56.2 | 1.38 GB, 5.9 ms | New format; see [trellis plan](reference/TRELLIS.md) |
+| EXL3 or FITQ 2.0 | 3.50 | 49.2 | 1.20 GB, 5.2 ms | Same as above |
 
-Keep Q4_K + Q5_1 for bring-up. EXL3 near 4 bpw is the first new format to consider and rotated INT4 the cheaper fallback. EXL3 saves at most about 1.5 ms of expert reads per token, so its case rests on 14 GiB of memory or on better quality at equal size.
+Keep Q4_K + Q5_1 for bring-up. A trellis format near 4 bpw is the first new format to consider and rotated INT4 the cheaper fallback. Of the two, EXL3 has kernels already tuned for Flash-Next, while FITQ 2.0 has [better published quality at equal size](reference/TRELLIS.md#what-others-have-measured), so test both. Either saves at most about 1.5 ms of expert reads per token, so the case rests on 14 GiB of memory or on better quality at equal size.
 
-Decide before writing kernels: encode the same few blocks in all four formats from BF16, with error feedback for the GGUF types as well, and compare output error on real activations. Include a repeated block and rarely used experts. Port EXL3 if 4.0 bpw matches or beats Q4_K + Q5_1, then confirm with the whole-model gates. Skip NVFP4 (about 4.5 bpw without hardware support here), KTQ at 5 bpw and hVQ at 5.6 bpw: none is smaller than the first build by enough to pay for a new format.
+Decide before writing kernels: encode the same few blocks in all five formats from BF16, with error feedback for the GGUF types as well, and compare output error on real activations. Include a repeated block and rarely used experts. Port the better trellis format if 4.0 bpw matches or beats Q4_K + Q5_1, then confirm with the whole-model gates. Skip NVFP4 (about 4.5 bpw without hardware support here), KTQ at 5 bpw and hVQ at 5.6 bpw: none is smaller than the first build by enough to pay for a new format. Skip [STQ](reference/TRELLIS.md#stq-the-exl3-layout-with-other-codebooks) too: its two-weight codebook loses to EXL3 at 4 bpw, and we found no Agnes pack.
 
 ## Capacity worksheet
 

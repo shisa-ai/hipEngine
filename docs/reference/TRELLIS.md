@@ -1,6 +1,6 @@
 ---
 status: current
-owns: Trellis weight quantization research, EXL3 implementation sequence and FITQ 2.0 comparison design.
+owns: Trellis weight quantization research, EXL3 implementation sequence, FITQ 2.0 comparison design and the STQ assessment.
 ---
 # Trellis weights: EXL3 first, FITQ 2.0 as a challenger
 
@@ -9,6 +9,8 @@ on the same source weights before investing in a second full runtime. The
 question is whether FITQ saves meaningful request time at comparable quality
 and memory on gfx1100 or gfx1151. Track time to produce a usable checkpoint
 separately: faster conversion alone could still help our model releases.
+[STQ](#stq-the-exl3-layout-with-other-codebooks) is not a third contender at our
+sizes, but its AMD kernels are worth reading.
 
 **Research status, 2027-01-02.** No trellis weight loader, decoder or encoder
 was found in hipEngine. The [kernel catalog](../KERNELS.md) and
@@ -16,6 +18,18 @@ was found in hipEngine. The [kernel catalog](../KERNELS.md) and
 paths, not weight-format support. The sources below document upstream designs.
 We have not run a matched EXL3/FITQ comparison or established a winner. This
 is a campaign plan, not a supported-format list or a production policy.
+
+## What others have measured
+
+Nothing here was run locally. Both FITQ results come from projects that chose
+FITQ. They justify comparing quality before we write routed-expert kernels, not
+skipping EXL3.
+
+| Comparison | Result | Limits |
+| --- | --- | --- |
+| [FITQ 1.0 and EXL3 on Flash-Next](https://huggingface.co/Morrowmake/Qwen3.8-Flash-Next-FITQ-3.90bpw-Morrowmake) (`0cca81f`), 114.09 and 114.19 GB files | KL from BF16 is 16% lower with FITQ on both text sets: 0.0057 against 0.0068 and 0.0229 against 0.0273. Task scores are close: MBPP+ 81.10% for both, BFCL 80.41% against 80.83%. | Published by FITQ's author. Uses format version 1, which FITQ 2.0 refuses to read. |
+| [FITQ 2.0 and EXL3 on NemoChonk Flash](https://github.com/BeebroxAI/nemochonk-engine-fitq2) (`3aca890`), two R9700 and Strix Halo | Mean output error of 12 expert layers re-encoded at 3 bits: 1.57% against 2.14%. One chat 67.3 against 62.6 tok/s, two chats 93.5 against 82.1, 18K-token prompt 1,045 against 913 tok/s. | Separate sessions and slightly older EXL3 builds. Strix Halo holds 13,067 of the 18,432 experts, so it is the nearest evidence for gfx1151. |
+| [STQ and EXL3 `mul1`](https://github.com/beamivalice/sushi/blob/f697210f4f7759a902c10926ed7c6af2b628ead0/docs/usage-stq.md) on synthetic Gaussian tiles | PAIR1 has about 5% more squared error at 3.5 bpw and 7.5% more at 4.0. SPEC1 is within 0.2% of `mul1` at both. | Published by STQ's author. We derived the PAIR1 figures through the SPEC1 column that both tables share. |
 
 ## What would change the decision?
 
@@ -26,6 +40,14 @@ is a campaign plan, not a supported-format list or a production policy.
   This tests loading and execution, not conversion cost or matched FITQ quality.
   Keep [Agnes pack extraction and rotated INT4 comparisons](../AGNES-3.1-PRO-CAMPAIGN.md)
   separate from this first test.
+- **Compare FITQ and EXL3 without converting.** Use Qwen4-35B-A3B, from the same
+  family. The [FITQ 2.0 3.75 bpw pack](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw)
+  (`e488cb3`) lists 16.78 GB of GPU weights, including 0.93 GB of drafter and
+  vision. The [EXL3 3.17 and 3.65 bpw packs](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3)
+  (`ee2ff78`, `7617b0a`) have 15.84 and 17.92 GB outside the n-gram table, so they
+  bracket it. Check what each total includes and use one n-gram table for all
+  three. The seven Flash-Next FITQ packs we checked are version 1, so a
+  Flash-Next comparison needs our own conversion.
 - **Compare conversions.** Pick one supported dense model and one mixture-of-experts
   (MoE) model from our own releases. Pin a BF16 source, tokenizer, template,
   calibration sample and disjoint evaluation set. First target 3.5 bits per
@@ -90,7 +112,7 @@ post-training approach guarantees a cheap search on our hardware.
 | Converter | First comparison | Optional quality work |
 | --- | --- | --- |
 | [EXL3](https://github.com/turboderp-org/exllamav3/blob/master/doc/convert.md) | Layerwise Hessians (error sensitivity) and fused Viterbi path search. `--bits` targets an average; `--resume` uses the work directory. | Compare `--hq` at matched bytes, then `--moe_affinity_eps` for routed calibration. Control `--head_bits`, `--embed_bits`, `--mtp_bits`, `--vision_bits` and `--ngram_bits` explicitly. Use `--recipe` or [self-calibration](https://github.com/turboderp-org/exllamav3/blob/master/doc/optimize.md) for custom allocation. |
-| [FITQ 2.0](https://github.com/Morrowmake/fitq/blob/main/docs/CONVERTING.md) | `--bpw` or `--size`; compare fast and standard. Fast reduces search or sensitivity work but still computes output sensitivity using backward passes. | Test `--calib`, optional `--personalize` on curated training examples, then `--heal` separately. Never tune on evaluation prompts. |
+| [FITQ 2.0](https://github.com/Morrowmake/fitq/blob/main/docs/CONVERTING.md) | Runs on RDNA3 and RDNA4 with ROCm PyTorch; RDNA3.5 (gfx1151) is not named, so test it. Has built-in profiles for `qwen4_exp`, `muse_glimmer` and `nemochonk`. `--bpw` or `--size`; compare fast and standard. Fast reduces search or sensitivity work but still computes output sensitivity using backward passes. | Test `--calib`, optional `--personalize` on curated training examples, then `--heal` separately. Never tune on evaluation prompts. |
 
 Smooth **model** sizing comes from mixing discrete tensor rates, not arbitrary
 precision in every tile. For example, [Crucible's reconstruction](https://github.com/jaedync/crucible-strix-halo/blob/main/docs/EXL3_FORMAT.md)
@@ -124,6 +146,30 @@ including unpacking, activation conversion and memory traffic. Check which
 kernel ran. Use each format's own decoded-weight reference to separate
 quantizer loss from runtime error; tile dimensions alone do not imply compatible streams.
 
+### STQ: the EXL3 layout with other codebooks
+
+STQ (Sushi Trellis Quant) keeps EXL3's 16×16 circular tiles, H128 on both sides
+and FP16 `suh`/`svh` scales. It changes the codebook and the tile order.
+
+- **PAIR1** decodes two weights from one 16-bit window: one multiply, a rotate,
+  two masks and two FP16 additions. Rates are n/16 bpw for even n, 1.5–4 bpw in the
+  original table. Tiles are stored in output pairs, `[N/32,K/16,2,n]`.
+- **SPEC1** decodes one weight per window: one multiply, one mask and one FP16
+  addition. It matches `mul1` quality near 4 bpw. Krater's GPU code has no SPEC1 path.
+
+Do not add STQ for Agnes or other models near 3.5–4 bpw. PAIR1's extra error there
+equals roughly 0.04–0.05 bpw (our calculation), and its saving is decode arithmetic
+that we have not shown to be a limit. Published [Flash-Next STQ packs](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw)
+use SPEC1 and target Apple Silicon. Reconsider PAIR1 if a model must fit at 2.5 bpw
+or less, where its gap to `mul1` is about 1%, or if EXL3 decode proves limited by
+arithmetic rather than memory reads.
+Because only the codebook and tile order differ, an EXL3 implementation with a
+separate codebook step could add it cheaply.
+
+Sushi's converter needs macOS. [OrbitQuant](https://github.com/iamwavecut/OrbitQuant)
+(Apache-2.0, PyTorch) also writes STQ codes, but it normally uses another rotation;
+we have not checked that its output fits these kernels.
+
 ## Implementation sequence
 
 1. **EXL3 fixtures and CPU reference.** Pin upstream code and a real checkpoint.
@@ -131,23 +177,30 @@ quantizer loss from runtime error; tile dimensions alone do not imply compatible
    word boundaries, permutation, marker defaults and mixed rates. Compare exact
    reconstructed tiles and transformed matrices with upstream. Test malformed
    metadata, missing auxiliaries and incompatible geometry. Use float64 as the
-   operator reference and reproduce intermediate rounding separately.
-2. **Native loading and dense decode.** Group tensors once at load time. Keep
+   operator reference and reproduce intermediate rounding separately. Run FITQ's
+   official conformance vectors in the same harness.
+2. **Choose the expert format offline.** Before writing routed-expert kernels,
+   compare EXL3 and FITQ 2.0 from reference reconstruction: first the ready
+   Qwen4-35B-A3B packs, then a few Agnes blocks encoded from BF16 at equal bytes.
+   If FITQ is clearly better, build its routed experts first in step 5 and keep
+   EXL3 for loading existing packs.
+3. **Native loading and dense decode.** Group tensors once at load time. Keep
    packed storage resident; verify any reorder preserves decoded tiles. Register
    separate transform, decode and multiply primitives, then fused Wave32 paths
    on gfx1100 and gfx1151. Start with one real `mul1` projection and H128
    (128-wide Hadamard) where specified. Test other geometries explicitly.
-3. **Complete a public model path.** Cover attention, feed-forward layers,
+4. **Complete a public model path.** Cover attention, feed-forward layers,
    head and embeddings including unquantized exceptions. Test small batches,
    prompt WMMA and split execution. Share transformed inputs only when the
    full input transform agrees. Verify same-schedule determinism and route
    selection, not just a standalone kernel result.
-4. **Routed experts and coverage.** Group mixed-rate gate/up/down weights,
+5. **Routed experts and coverage.** Group mixed-rate gate/up/down weights,
    test routing and reduction, then paired projections, multi-token prediction
    and row-addressable tables as required. Keep GGUF extensions a separate
    importer; never require conversion to GGUF for native checkpoints.
-5. **FITQ pilot.** Start with official conformance vectors and offline quality.
-   Reuse loading, scheduling and test infrastructure, not EXL3 bit extraction.
+6. **FITQ pilot.** Unless step 2 moved it forward, start here. Reuse loading,
+   scheduling and test infrastructure, not EXL3 bit extraction. Read the
+   [Strix Halo expert kernels](https://github.com/BeebroxAI/nemochonk-engine-fitq2/blob/3aca890ed97a92c2eac3c5a04977b4f4f1dfa17c/src/fitq2/fitq_experts.hip) first.
    Validate the INT8 path against the high-precision path before the paired
    request comparison above. Expand coverage only where justified.
 
@@ -166,6 +219,10 @@ porting. The [engine survey](EXTERNAL-ENGINES.md) covers broader serving tradeof
 | [ExLlamaV3](https://github.com/turboderp-org/exllamav3) · [checkpoints](https://huggingface.co/collections/turboderp/exl3-models-67f2dfe530f05cb9f596d21a) | Canonical converter, reconstruction and upstream CUDA/Linux ROCm Wave32 baseline. |
 | [strix-trellis](https://github.com/hyukudan/strix-trellis) | NumPy reference, mapped loader, C ABI, H128, gfx1151 small-row decode and prefill. Distinguish operator-only expert tests from dense integration. |
 | [Crucible kernels](https://github.com/jaedync/crucible-strix-halo/tree/main/engine/exl3/kernels) · [metadata](https://github.com/jaedync/crucible-strix-halo/blob/main/docs/EXL3_CHECKPOINT_METADATA.json) | `codebook.h`, `lane_window.h`, `sub2_mul1.h`, ordered GEMV and paired/MoE WMMA. Study eight weights per lane and column-block repacking on gfx1151. |
+| [Caldera](https://github.com/yassinsolim/caldera/blob/c969038794367217e98ce8b35bef250e45bd5055/src/kernels/cuda/exl3_kernels.cu) (MIT, `c969038`) | Routed experts in HIP with one WMMA path for EXL3 `mul1` and STQ PAIR1, and a 640-wide (five-block) split. Its author's gfx1151 tests: 32-lane dequantization with two companion changes gained 2.2% on a 4K prompt; fusing the following stages into the multi-row expert kernel cost 3% in one drafting test, so Strix Halo leaves that off. The one-row `v_dot2` path is PAIR1 only. |
+| [NemoChonk engine](https://github.com/BeebroxAI/nemochonk-engine) and its [FITQ 2.0 fork](https://github.com/BeebroxAI/nemochonk-engine-fitq2) (Apache-2.0, `3aca890`) | EXL3 and FITQ 2.0 experts written for gfx1201 and gfx1151 in one engine. FITQ dense layers use INT8 dot4 for one or two rows and INT8 WMMA above. Experts switch to grouped WMMA above a threshold, with a Strix Halo version that decodes without shared memory. Code is specialized to one model and three GPUs. |
+| [Krater](https://github.com/syntstar/krater/blob/d9b85eac168c635c7a6eec476bfcf8fdfa014665/include/basalt/kernels/stq_pair1_g11.cuh) (MIT, `d9b85ea`) | Dense STQ PAIR1 kernels, enabled on gfx1100 only. Techniques for our EXL3 WMMA path: each half of a Wave32 reads operand A from 16 lanes, which frees the other 16 to decode; eight codewords are interleaved to avoid stalls; unaligned 64-bit shared-memory reads are avoided. Verify each on gfx1151. |
+| STQ references: [Sushi](https://github.com/beamivalice/sushi) (MIT) and [Skalith](https://github.com/florian862-art/skalith) (code Apache-2.0 or MIT, specification CC BY 4.0) | Origin of the format, and a NumPy decoder with test vectors. Do not use `beamivalice/stq-codec`: its "MIT + No Claude" license excludes Anthropic and Claude, and requires derived work to carry that clause. |
 | [Carnelian HIP](https://github.com/android-imdad/Carnelian/blob/rx7900xtx/engine/src/kernels/cuda/exl3_kernels.cu) · [parity](https://github.com/android-imdad/Carnelian/blob/rx7900xtx/engine/src/kernels/exl3_gpu_parity.cpp) · [encoder](https://github.com/android-imdad/Carnelian/tree/rx7900xtx/terminal/tools/trellis) | gfx1100 packed integer codebook arithmetic and routed experts, not evidence of general checkpoint support. |
 | [Kyojin HIP MMA](https://github.com/Yamz-Labs/kyojin/blob/main/kyojin_core/ext/csrc/hip/hip_mma.cuh) · [quant kernels](https://github.com/Yamz-Labs/kyojin/tree/main/kyojin_core/ext/csrc/quant) | CUDA fragment adaptation, matrix instructions and large MoE layouts. |
 | [ranma.cpp](https://github.com/saturnsky/ranma.cpp/blob/ranma/docs/ranma/exl3.md) · [converter](https://github.com/saturnsky/ranma.cpp/blob/ranma/conversion/exl3.py) · [C decoder](https://github.com/saturnsky/ranma.cpp/blob/ranma/ggml/src/ggml-exl3.c) | Custom GGUF types and metadata, unchanged tile bytes in a new order, `rot_in`/`rot_out` and `MUL_MAT_HAD`. Not stock GGUF compatibility. |
