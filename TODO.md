@@ -74,7 +74,6 @@ Inkling 2, Hy4.1 and Muse Glimmer serve several requests since 2027-01-02 ([less
 
 All 605 GPU kernel files and 208 live files ran. What is open:
 
-- [ ] **Qwen3.6: a check of eight rows picks other words than single steps** — 6 of 48 rows, by up to 0.8 in the scores, where v0.14.0 agreed in all 48. The scores differ by as much in both versions (KL up to 0.39 now, up to 1.3 then), so neither is exact. Find the stage that makes the difference, first the choice of experts. `test_eight_moe_rows_match_greedy_on_both_attention_schedules` fails until then. It concerns requests that ask for drafts, which are off by default here.
 - [ ] **Qwen4's switch tests in full** — after `d6dac3419` one case of each of 11 files has passed. Five more files ran into a limit of 15 minutes: `expert_grid_owner`, `gr_iu8_owner`, `q4_iu8_owner`, `q4_iu8_prefill_owner` and `q8_selected_owner`. About two hours, because nearly every case loads Flash-Next again.
 - [ ] **Speed of Laguna, Inkling 2's Q8 route and Q8 decode** after the changes to their tests. About an hour.
 

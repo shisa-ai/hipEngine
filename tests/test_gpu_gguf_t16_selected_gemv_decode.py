@@ -4032,10 +4032,11 @@ def test_q6_t16_selected_chunk8_matches_direct_quality_gate(
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+@pytest.mark.parametrize("inputs", [1, 4, 8])
 def test_q4_t16_selected_dual_silu_chunk8_matches_tile8_quality_gate(
-    t16_selected_library,
+    t16_selected_library, inputs,
 ) -> None:
-    rows = 8
+    rows = inputs * 8
     selected = (np.arange(rows, dtype=np.int64) * 7) % 5
     in_features, out_features = 2048, 512
     num_experts = 5
@@ -4048,7 +4049,7 @@ def test_q4_t16_selected_dual_silu_chunk8_matches_tile8_quality_gate(
     )
     ta = repack_gguf_q4_k_tile16(qa).tiles
     tb = repack_gguf_q4_k_tile16(qb).tiles
-    x = rng.normal(0.0, 0.1, size=(1, in_features)).astype(np.float32)
+    x = rng.normal(0.0, 0.1, size=(inputs, in_features)).astype(np.float32)
     x_bf16 = _f32_to_bf16_u16(x)
 
     ref_bits = _run_direct_dual_silu(

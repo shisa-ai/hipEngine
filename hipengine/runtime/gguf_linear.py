@@ -2886,9 +2886,14 @@ def long_verifier_scalar_pair_grid_session(layer_type: str | None) -> Iterator[N
         _long_verifier_scalar_pair_grid_scope.reset(token)
 
 
+def moe_verifier_decode_order() -> bool:
+    """Whether this verifier block must follow decode's reduction order."""
+    return _q8_t16_verifier_decode.get()
+
+
 @contextlib.contextmanager
 def q8_t16_verifier_decode_session(enabled: bool) -> Iterator[None]:
-    """Use decode reductions for Q8 projections in a single verifier block."""
+    """Keep projections, attention and experts on decode reductions for one block."""
     token = _q8_t16_verifier_decode.set(enabled)
     try:
         yield

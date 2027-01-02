@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -381,8 +382,6 @@ def test_native_target_graph_keeps_its_own_linear_commit_tables(
 def test_k1_f32_override_is_explicit_and_leaves_environment_untouched(
     monkeypatch,
 ) -> None:
-    import os
-
     residual_env = "HIPENGINE_GGUF_VERIFY_F32_RESIDUAL"
     post_norm_env = "HIPENGINE_GGUF_VERIFY_F32_POST_NORM"
     monkeypatch.setenv(residual_env, "1")
@@ -3343,7 +3342,7 @@ def _write_full_kv(session, values: tuple[np.ndarray, ...]) -> None:
         )
 
 
-_MODEL = Path("/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
+_MODEL = Path(os.environ.get("HIPENGINE_QWEN35_MOE_GGUF", "/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"))
 _ORNITH = Path("/models/gguf/Ornith-1.5-35B-Q4_K_M.gguf")
 
 

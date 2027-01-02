@@ -139,6 +139,7 @@ class FfnGeometry:
     #: Dense FFN width. Required by the dense schedule; the MoE bodies never
     #: read it, so a MoE-only caller may pass ``None``.
     ffn_size: int | None = None
+    decode_order: bool = False
 
 
 @dataclass(frozen=True)
@@ -1477,7 +1478,7 @@ def run_post_attention_moe_rows(
         )
     elif kernels.selected_ffn_modes(
         gate_weight.spec.quant_key, up_weight.spec.quant_key, down_weight.spec.quant_key,
-        allow_legacy_silu=False,
+        allow_legacy_silu=geometry.decode_order and selected_f32_ptr is None and not f32_selected_intermediate,
     )[0] == "dual_silu" and ops.selected_raw_moe_pair_silu(
         gate_weight,
         up_weight,
@@ -1491,13 +1492,12 @@ def run_post_attention_moe_rows(
         out_features=cfg.expert_feed_forward_length,
         stream=stream,
         runtime=runtime,
-        allow_legacy=False,
+        allow_legacy=geometry.decode_order,
     ):
         expert_silu_ready = True
     else:
-        # The Q4T16 dual+SiLU fusion is decode-only for now.  In rows>1
-        # bulk prefill the extra exp/rounding work in the GEMV accumulator
-        # did not pay for the removed SiLU launch, so keep the split path.
+        # Prefill keeps the split path. Verifying with it instead of decode's
+        # fused Q4T16 gate/up changes the rounding before the down projection.
         q8_1_workspace_ptr = ops.optional_q8_1_workspace_ptr(
             scratch,
             rows,

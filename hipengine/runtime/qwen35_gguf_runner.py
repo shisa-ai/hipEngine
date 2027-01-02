@@ -520,6 +520,7 @@ from hipengine.runtime.gguf_linear import (
     q8_t16_dual_wmma_prefill_session,
     q8_t16_pair_rowtile_min_rows_session,
     q8_t16_rowtile_all_session,
+    moe_verifier_decode_order,
     q8_t16_verifier_decode_session,
     wide_f16_activation_enabled,
     wide_f16_activation_session,
@@ -974,7 +975,13 @@ def _decode_batch_attention_selectors(
         try_launch_dense_q8_triple_dp4a_f32=q8_f32,
         try_launch_dense_q8_triple_dp4a=q8_bf16,
         int8_kv_prompt_write_fn=_gguf_int8_kv_prompt_write_fn,
-        paged_attn_context_batch=lambda: runner._paged_attn_context_batch,
+        # The generic batch leaf sums in 256 threads. Decode can use a different tree.
+        paged_attn_context_batch=lambda: (
+            runner._full_attn_decode_short_batch_fn(scratch.prefill_spans)
+            if moe_verifier_decode_order() and backend_package_capability(
+                runner.backend, "GGUF_SHORT_C1_BATCH_ATTN_MAX_CONTEXT", 0
+            ) >= scratch.start + rows else runner._paged_attn_context_batch
+        ),
         packed_ar_attention_batch_kernel=partial(
             _layer_runner_method, runner, "_packed_ar_attention_batch_kernel"
         ),
@@ -990,6 +997,7 @@ def _layer_ffn_geometry(runner) -> _layer_ffn.FfnGeometry:
         hidden_size=runner.hidden_size,
         backend=getattr(runner, "backend", None),
         ffn_size=getattr(runner, "ffn_size", None),
+        decode_order=moe_verifier_decode_order(),
     )
 
 
