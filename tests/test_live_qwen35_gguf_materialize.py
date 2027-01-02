@@ -541,10 +541,10 @@ def test_qwen35_gguf_materializes_dense_bf16_fallback_records() -> None:
         assert ssm_alpha.allocation().tensor.shape == (16, 1024)
 
         ffn_gate = ud.layer(8).weight("ffn_gate")
-        assert ffn_gate.spec.layout == LAYOUT_DENSE_BF16
+        assert ffn_gate.spec.layout == LAYOUT_RAW_GGUF  # Dense IQ4_XS has kernels of its own.
         assert ffn_gate.spec.quant_key == "gguf_iq4_xs"
-        assert ffn_gate.allocation().tensor.dtype == DType.BF16
-        assert ffn_gate.allocation().tensor.shape == (3584, 1024)
+        assert ffn_gate.allocation().tensor.dtype == DType.INT8
+        assert ffn_gate.allocation().tensor.shape == (3584, 544)
     finally:
         ud.free(runtime=runtime)
 

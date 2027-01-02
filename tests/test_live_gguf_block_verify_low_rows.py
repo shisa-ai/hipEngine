@@ -12,6 +12,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tests._long_text import long_text
+
 _NAME = "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
 MODEL = next((path for folder in ("", "Qwen3.6-35B-A3B-MTP-GGUF")
               if (path := Path("/models/gguf", folder, _NAME)).exists()), Path("/models/gguf", _NAME))
@@ -82,8 +84,7 @@ def test_block_verify_goes_on_past_1024_tokens(hip_test_target_arch: str) -> Non
     from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
     from hipengine.tokenization.gguf import Qwen35GGUFTokenizer
 
-    text = (Path(__file__).parents[1] / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
-    tokens = Qwen35GGUFTokenizer.from_gguf_info(GGUFReader(MODEL).info).encode(text)[:1506]
+    tokens = Qwen35GGUFTokenizer.from_gguf_info(GGUFReader(MODEL).info).encode(long_text())[:1506]
     with Qwen35GGUFResidentSession(MODEL, use_wmma_prefill=True, use_gemv_decode=True,
                                    max_sequence_length=2048) as session:
         for start in (1016, 1020, 1500):

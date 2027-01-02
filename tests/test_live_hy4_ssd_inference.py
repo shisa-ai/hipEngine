@@ -118,12 +118,13 @@ def test_hy4_forcing_tracks_public_generation(hy4_model, profile, monkeypatch):
             runner.reset()  # abandon the shorter request before its first decode
             second = teacher_force(runner, prompt, expected)
             assert second.row_sha256 == first.row_sha256
-        # A short prompt can reserve the full device sort range for decode.
+        # A short prompt can reserve everything that the device holds. Only what is longer runs on the host.
         bound = hy4_gguf.sparse_limit(gen.model.config)
-        runner.prefill_for_scoring(ids[:7], steps=bound - 7)
+        runner.prefill_for_scoring(ids[:7], steps=min(bound, gen.max_sequence_length) - 7)
         assert isinstance(runner._session, hy4_gguf.Hy4DeviceSession)
-        runner.prefill_for_scoring(ids[:7], steps=bound - 6)
-        assert isinstance(runner._session, Hy4Session)
+        if bound < gen.max_sequence_length:
+            runner.prefill_for_scoring(ids[:7], steps=bound - 6)
+            assert isinstance(runner._session, Hy4Session)
     assert runner._session is None
 
 
