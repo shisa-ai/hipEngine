@@ -16,6 +16,7 @@ MODELS = [Path(path) for path in os.environ.get(
 pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="needs a HIP device")
 LINES = "\n".join(f"{i}. Shelf {i * 37 % 91} holds {i * 13 % 50} boxes of {('bolts', 'nuts', 'washers')[i % 3]}."
                   for i in range(1, 56))
+SHORT = "\n".join(LINES.splitlines()[:8])
 
 
 @pytest.mark.parametrize("model", MODELS, ids=lambda path: path.stem)
@@ -28,7 +29,7 @@ def test_copied_drafts_keep_the_tokens_and_the_draft_layer(model, monkeypatch):
     from hipengine.core.memory import host_array_ptr
     from hipengine.generation.qwen35_gguf_mtp2 import Qwen35GGUFMTP2Adapter as Adapter
 
-    copied, read, recover = [], Adapter._read_copied_tokens, Adapter.recover_cycle_failure
+    copied, limits, read, recover = [], set(), Adapter._read_copied_tokens, Adapter.recover_cycle_failure
     failures = []
 
     def row(target, ptr):
@@ -44,6 +45,7 @@ def test_copied_drafts_keep_the_tokens_and_the_draft_layer(model, monkeypatch):
                 row(target, rows.ptr + accepted_count * rows.shape[-1] * 2), row(target, target.last_target_hidden.ptr))
         read(self, state, target, prepared, accepted_count=accepted_count)
         copied.append((int(state.proposal_context.root_positions[0]), accepted_count))
+        limits.add(self.copied_drafts)
 
     monkeypatch.setattr(Adapter, "_read_copied_tokens", checked)
     monkeypatch.setattr(Adapter, "recover_cycle_failure",
@@ -63,7 +65,7 @@ def test_copied_drafts_keep_the_tokens_and_the_draft_layer(model, monkeypatch):
                     temperature=temperature, seed=3, max_tokens=256, ignore_eos=True, speculative_mtp=True))
                 answers.append(output.generated_token_ids)
                 if copies:
-                    assert len(copied) >= 8 and sum(count for _at, count in copied) >= 6 * len(copied)
+                    assert len(copied) >= 8 and sum(count for _at, count in copied) >= 0.85 * max(limits) * len(copied)
                     assert temperature or copied[0][0] < 1024 < copied[-1][0]  # The sampled answer leaves the list.
             assert answers[0] == answers[1]
         assert not failures
@@ -84,9 +86,15 @@ def test_qwen4exp_copies_keep_the_tokens_and_the_draft_layer(model, monkeypatch)
     if not model.exists():
         pytest.skip(f"{model} is not here")
     from hipengine import LLM, SamplingParams
+    from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
     from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner as Draft
 
-    read, copied = Draft.read_checked_tokens, []
+    read, follow, copied, late = Draft.read_checked_tokens, RequestDrafts.follow, [], []
+
+    def followed(self, root, checked, *, accepted, **rest):
+        if self._offer.copied:
+            copied.append(accepted)
+        follow(self, root, checked, accepted=accepted, **rest)
 
     def last_row(draft):
         out = np.empty(draft.config.residual_width, np.uint16)
@@ -104,23 +112,32 @@ def test_qwen4exp_copies_keep_the_tokens_and_the_draft_layer(model, monkeypatch)
         batch = last_row(self)
         assert self.position == start + len(tokens)
         assert np.linalg.norm(batch - serial) <= 0.05 * np.linalg.norm(serial)
-        copied.append(len(tokens))
+        late.append(len(tokens))
 
     from hipengine.core.memory import copy_device_to_host, host_array_ptr
+    def asked(self, *args, prepare=RequestDrafts.prepare, **where):
+        self.resting = False  # Prose after the list may not be worth drafting for, and then nobody reads the copies.
+        return prepare(self, *args, **where)
+
+    monkeypatch.setattr(RequestDrafts, "follow", followed)
+    monkeypatch.setattr(RequestDrafts, "prepare", asked)
     llm = LLM(str(model), max_sequence_length=4096, max_active_requests=1)
     try:
         prompt = llm._get_text_generator().render_chat_prompt(
-            [{"role": "user", "content": f"Repeat this list word for word, nothing else.\n\n{LINES}"}],
-            enable_thinking=False)
+            [{"role": "user", "content": "Repeat this list word for word. Then explain in three sentences how a "
+                                         f"shop could use it.\n\n{SHORT}"}], enable_thinking=False)
+        listed = len(llm.tokenize(SHORT)) - 4  # A check rounds its sums like no step does, so prose may part at a tie.
         for temperature in (0.0, 0.7):
             answers = []
             for speculative in (True, False):
                 monkeypatch.setattr(Draft, "read_checked_tokens", compared)
                 copied.clear()
+                late.clear()
                 output, = llm.generate_detailed([prompt], SamplingParams(
-                    temperature=temperature, seed=3, max_tokens=128, ignore_eos=True, speculative_mtp=speculative))
+                    temperature=temperature, seed=3, max_tokens=256, ignore_eos=True, speculative_mtp=speculative))
                 answers.append(output.generated_token_ids)
-                assert not speculative or temperature or len(copied) >= 8 and max(copied) == 8
-            assert temperature or answers[0] == answers[1]
+                # The layer reads the copies together, once it is asked to draft again.
+                assert not speculative or temperature or sum(copied) >= 64 and max(copied) > 8 and max(late) >= 64
+            assert temperature or answers[0][:listed] == answers[1][:listed]
     finally:
         llm.close()

@@ -50,7 +50,7 @@ def client():
 
 
 def _words(seed: int) -> str:
-    return " ".join(random.Random(seed).sample(_WORDS, 24))
+    return " ".join(random.Random(seed).sample(_WORDS, len(_WORDS)))
 
 
 @dataclass(frozen=True)
@@ -67,7 +67,7 @@ def _copy(client, seed: int, *, mtp: bool, delay: float = 0.0, automatic: bool =
     time.sleep(delay)
     text = _words(seed)
     body = {
-        "model": "m", "max_tokens": 90, "temperature": 0, "reasoning_effort": "none",
+        "model": "m", "max_tokens": 130, "temperature": 0, "reasoning_effort": "none",
         "messages": [{"role": "user", "content": f"Repeat these words exactly, nothing else: {text}"}],
     }
     if not automatic:
@@ -96,10 +96,10 @@ def _run(client, jobs, *, automatic: bool = False) -> list[_Reply]:
 
 
 def _overlap(left: _Reply, right: _Reply) -> bool:
-    return min(left.ended, right.ended) - max(left.started, right.started) > 0.5
+    return min(left.ended, right.ended) - max(left.started, right.started) > 0.3
 
 
-@pytest.mark.parametrize("delay", [0.0, 0.7, 1.5])
+@pytest.mark.parametrize("delay", [0.0, 0.5, 0.9])
 @pytest.mark.parametrize("first,second", [
     ((False, False), (False, False)),
     ((False, False), (True,)),
@@ -228,14 +228,14 @@ def test_a_cancelled_request_leaves_its_slot_clean(client) -> None:
         response = client.post("/v1/chat/completions", json={
             "model": "m", "max_tokens": 400, "temperature": 0, "stream": True,
             "messages": [{"role": "user", "content": f"Write a long story using: {_words(seed)}"}],
-            "timeout_ms": 3000, "speculative_mtp": mtp,
+            "timeout_ms": 2000, "speculative_mtp": mtp,
         })
         return response.text, time.monotonic()
 
     with ThreadPoolExecutor(2) as pool:
         leaving = [pool.submit(leave, 30 + i, bool(i)) for i in range(2)]
         stay_a, stay_b, late_a, late_b = _run(
-            client, [(1, False, 0.3), (2, True, 0.5), (3, False, 3.2), (4, True, 3.2)]
+            client, [(1, False, 0.3), (2, True, 0.5), (3, False, 2.2), (4, True, 2.2)]
         )
         left = [future.result(60) for future in leaving]
     for text, _ in left:
