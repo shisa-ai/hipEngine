@@ -70,6 +70,17 @@ Inkling 2, Hy4.1 and Muse Glimmer serve several requests since 2027-01-02 ([less
 - [ ] **Hy4.1 ignores `"speculative_mtp": false`** — its session drafts by itself, and the field only reaches models that declare an MTP route. Give its plugin a serving declaration like Gemma 4's and let `open_frame(drafts=)` choose.
 - [ ] **Hy4.1's host session and the dense Llama path** still serve one request at a time.
 
+### Left from the live tests of 2027-01-02, gfx1151
+
+All 605 GPU kernel files and 208 live files ran. What is open:
+
+- [ ] **Qwen3.6: a check of eight rows picks other words than single steps** — 6 of 48 rows, by up to 0.8 in the scores, where v0.14.0 agreed in all 48. The scores differ by as much in both versions (KL up to 0.39 now, up to 1.3 then), so neither is exact. Find the stage that makes the difference, first the choice of experts. `test_eight_moe_rows_match_greedy_on_both_attention_schedules` fails until then. It concerns requests that ask for drafts, which are off by default here.
+- [ ] **Gemma 4: two drafting requests answer otherwise than each alone** — production's check rounds by the number of rows since `1cd290564`, and the test wants the same text. Run `test_live_packed_mtp_matches_independent_greedy_requests` with the exact check of `strict`, or compare as the quality rules say.
+- [ ] **Qwen4's switch tests in full** — after `d6dac3419` one case of each of 11 files has passed. Five more files ran into a limit of 15 minutes: `expert_grid_owner`, `gr_iu8_owner`, `q4_iu8_owner`, `q4_iu8_prefill_owner` and `q8_selected_owner`. About two hours, because nearly every case loads Flash-Next again.
+- [ ] **Qwen4-35B's copied drafts** — the test wants to see the MTP layer read a finished copy, and on this model it never did within 256 tokens, though the copies themselves were right. `test_qwen4exp_copies_keep_the_tokens_and_the_draft_layer` fails for the 35B and passes for Flash-Next.
+- [ ] **The memory-pressure test stores too few prompts** — `test_clients_that_leave_while_memory_is_short` wants a stored prompt to make way, and for Qwen3.6 and the 27B only two are stored where two fit. Its prompts come from docs/ARCHITECTURE.md: it passes with the text of v0.14.0 on today's code, and fails with today's text and with three other texts. Choose prompts that are sure to store three. The comparison of answers after the pressure has not run with today's text.
+- [ ] **Speed of Laguna, Inkling 2's Q8 route and Q8 decode** after the changes to their tests. About an hour.
+
 ## After v0.13.0
 
 - [ ] **NemoChonk Nano's loss in Japanese** — production is 0.011 ± 0.007 nats/token worse than `strict` on the quality gate's Japanese texts. Small, within the limit of 0.02, but more than rounding. Find which FP16 or fused route causes it. See [MODEL-NEMOCHONK.md](docs/model-cards/MODEL-NEMOCHONK.md).
@@ -79,7 +90,6 @@ Inkling 2, Hy4.1 and Muse Glimmer serve several requests since 2027-01-02 ([less
 - [ ] **gfx1151 stall guard remaps healthy waits** — any wait over 2 s is remapped every 2 s, including a 6 s prefill on a bare session. Decide on the wait length or a progress check; shortening it makes this worse.
 - [ ] **gfx1151 stall reports** — rerun the single-file reproducer for longer on the Framework Desktop (0 stalls in 1,099 bursts over 60 s) and add the result to the upstream issue #10959.
 - [ ] **Bare-session bulk prefill is slow** — about 1,000 tokens in 28 s, against 2 s through `LLM.generate()`.
-- [ ] **Mixed decode group test is timing sensitive** — the overlap check in `tests/test_live_gguf_mixed_decode_groups.py` can fail when the first request finishes early.
 - [ ] **GPU tier leaks state between tests** — five tests fail in a shared process and pass alone.
 - [ ] **Retest on gfx1100** — v0.12.0 ran on gfx1151 only; include the 24 GB capacity gate.
 - [ ] **Live tests that need missing models** — PARO, DMS serving, the 35B Q3 cases, Qwen3.8-27B UD, Gemma 4 MTP GGUF.
