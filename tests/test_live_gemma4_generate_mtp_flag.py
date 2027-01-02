@@ -100,8 +100,7 @@ def test_live_gemma4_attached_mtp_preserves_plain_request_state():
         diagnostics = speculative.telemetry.diagnostics
         assert diagnostics["proposed_draft_tokens"] > 0
         # The telemetry has to say which verify contract ran: only the exact one
-        # promises plain greedy's tokens. The resident scheduler verifies with
-        # the row-exact fallback whatever the profile selects for prefill.
+        # promises plain greedy's tokens.
         if diagnostics["target_verify"] == "batched_exact":
             assert before.generated_token_ids == speculative.generated_token_ids
             assert diagnostics["verify_equivalence"] == "bit_identical_to_target_ar_greedy"
@@ -118,25 +117,31 @@ def test_live_gemma4_attached_mtp_preserves_plain_request_state():
         llm.close()
 
 
-def test_live_packed_mtp_matches_independent_greedy_requests():
-    """Two real requests must share a target launch without changing either answer."""
+@pytest.mark.parametrize("profile", ["strict", "production"])
+def test_live_packed_mtp_matches_independent_greedy_requests(profile):
+    """Swapping slots preserves both answers. Strict also matches one request at a time."""
     draft = _MODEL_DIR / "MTP" / "mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
     if not draft.exists():
         pytest.skip("needs the Gemma assistant GGUF sidecar")
     llm = LLM(
-        model=str(_TARGET), speculative_provider="gemma4_mtp", draft_model=str(draft),
+        model=str(_TARGET), speculative_provider="gemma4_mtp", draft_model=str(draft), execution_profile=profile,
         max_sequence_length=512, max_active_requests=2, speculative_candidate_budget=2,
     )
     prompts = ["Explain why the sky is blue.", "Write a Rust function to reverse a string."]
     params = SamplingParams(max_tokens=32, temperature=0, ignore_eos=True, speculative_mtp=True)
     try:
-        expected = [llm.generate_detailed([prompt], params)[0] for prompt in prompts]
+        # Production's dense reductions depend on the number of rows, not on their order.
+        exact = profile == "strict"
+        expected = [llm.generate_detailed([prompt], params)[0] for prompt in prompts] if exact else None
         for order in ((0, 1), (1, 0)):
             packed = llm.generate_detailed([prompts[i] for i in order], params)
+            if expected is None:
+                expected = packed
             for index, output in zip(order, packed, strict=True):
                 diagnostics = output.telemetry.diagnostics
                 assert 2 in diagnostics["physical_target_request_widths"]
-                assert diagnostics["target_verify"] == "batched_exact"
+                assert diagnostics["target_verify"] == ("batched_exact" if exact else "batched_wmma")
+                assert diagnostics["proposed_draft_tokens"] > 0
                 assert output.generated_token_ids == expected[index].generated_token_ids
                 assert output.text == expected[index].text
     finally:
