@@ -70,13 +70,6 @@ Inkling 2, Hy4.1 and Muse Glimmer serve several requests since 2027-01-02 ([less
 - [ ] **Hy4.1 ignores `"speculative_mtp": false`** — its session drafts by itself, and the field only reaches models that declare an MTP route. Give its plugin a serving declaration like Gemma 4's and let `open_frame(drafts=)` choose.
 - [ ] **Hy4.1's host session and the dense Llama path** still serve one request at a time.
 
-### Left from the live tests of 2027-01-02, gfx1151
-
-All 605 GPU kernel files and 208 live files ran. What is open:
-
-- [ ] **Qwen4's switch tests in full** — after `d6dac3419` one case of each of 11 files has passed. Five more files ran into a limit of 15 minutes: `expert_grid_owner`, `gr_iu8_owner`, `q4_iu8_owner`, `q4_iu8_prefill_owner` and `q8_selected_owner`. About two hours, because nearly every case loads Flash-Next again.
-- [ ] **Speed of Laguna, Inkling 2's Q8 route and Q8 decode** after the changes to their tests. About an hour.
-
 ## After v0.13.0
 
 - [ ] **NemoChonk Nano's loss in Japanese** — production is 0.011 ± 0.007 nats/token worse than `strict` on the quality gate's Japanese texts. Small, within the limit of 0.02, but more than rounding. Find which FP16 or fused route causes it. See [MODEL-NEMOCHONK.md](docs/model-cards/MODEL-NEMOCHONK.md).
