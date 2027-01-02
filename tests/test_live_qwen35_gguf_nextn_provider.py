@@ -1071,8 +1071,10 @@ def test_nextn_executor_prepares_exact_top1_through_quant_registry(
     quant_key: str,
 ) -> None:
     executor = object.__new__(Qwen35GGUFNextNExecutor)
+    executor._draft_screen = None
     weight = SimpleNamespace(
         spec=SimpleNamespace(quant_key=quant_key),
+        greedy_head=SimpleNamespace(head_sketch=None),
         allocation=lambda name: SimpleNamespace(tensor=SimpleNamespace(ptr=0x2000))
         if name in {"raw", "tiles"}
         else (_ for _ in ()).throw(KeyError(name)),
@@ -1161,7 +1163,9 @@ def test_nextn_executor_prefers_model_bound_hot_vocab_with_full_head_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executor = object.__new__(Qwen35GGUFNextNExecutor)
-    full_weight = SimpleNamespace(spec=SimpleNamespace(quant_key="gguf_q6_k_t16_qmicro_planar_v1"))
+    executor._draft_screen = None
+    full_weight = SimpleNamespace(spec=SimpleNamespace(quant_key="gguf_q6_k_t16_qmicro_planar_v1"),
+                                  greedy_head=SimpleNamespace(head_sketch=None))
     hot_weight = SimpleNamespace(spec=SimpleNamespace(quant_key="gguf_q6_k_t16_qmicro_planar_v1"))
     hot_vocab = SimpleNamespace(
         lm_head=hot_weight,
@@ -1221,6 +1225,7 @@ def test_nextn_executor_exact_top1_reads_only_token_and_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executor = object.__new__(Qwen35GGUFNextNExecutor)
+    executor._draft_screen = None
     kernel_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
     sync_calls: list[str] = []
     weight = object()
@@ -1269,6 +1274,7 @@ def test_nextn_executor_exact_top1_reads_only_token_and_value(
 
 def test_nextn_executor_mapped_top1_passes_compact_and_full_vocab() -> None:
     executor = object.__new__(Qwen35GGUFNextNExecutor)
+    executor._draft_screen = None
     calls = []
     executor.runtime = object()
     executor.hidden_size = 512
@@ -1627,6 +1633,7 @@ def test_device_batch_top1_keeps_model_step_enqueue_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executor = object.__new__(Qwen35GGUFNextNExecutor)
+    executor._draft_screen = None
     executor.hidden_size = 8
     executor.vocab_size = 16
     executor.max_requests = 2
@@ -1697,6 +1704,7 @@ def test_device_batch_top1_routes_selected_head_and_maps_full_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executor = object.__new__(Qwen35GGUFNextNExecutor)
+    executor._draft_screen = None
     executor.hidden_size = 8
     executor.vocab_size = 32
     executor.max_requests = 2
