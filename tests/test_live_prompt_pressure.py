@@ -16,7 +16,8 @@ import time
 
 import pytest
 
-from tests.test_live_prompt_routes import MODELS, ROOT, _hip_available
+from tests._long_text import long_text
+from tests.test_live_prompt_routes import MODELS, _hip_available
 
 pytestmark = pytest.mark.skipif(not _hip_available(), reason="requires ROCm")
 
@@ -70,8 +71,9 @@ def test_clients_that_leave_while_memory_is_short(name, monkeypatch):
 
     monkeypatch.setattr(PromptReuse, "__init__", seen)
     monkeypatch.setattr(PromptReuse, "with_room", scarce)
-    words = (ROOT / "docs/ARCHITECTURE.md").read_text().split()
-    starts = ["Read these notes.\n\n" + " ".join(words[at:at + 700]) for at in (0, 700)]
+    words = long_text().split()
+    # Three unrelated beginnings for two places, each with several related continuations.
+    starts = ["Read these notes.\n\n" + " ".join(words[at:at + 700]) for at in (0, 700, 1200)]
     prompts = [start + tail for start in starts for tail in (
         "", "\n\nWhat are they about? They are about", "\n\n" + " ".join(words[1400:1700]), "\n\n" + " ".join(words[1500:1900]))]
 
@@ -128,6 +130,10 @@ def test_clients_that_leave_while_memory_is_short(name, monkeypatch):
             """How many prompts gave way. A model can move them to the host first."""
             return sum(store.counts["evictions"] + store.counts.get("host_moves", 0) for store in used)
 
+        # All three must be cacheable, independent of which streaming clients leave early.
+        for start in starts:
+            client.post("/v1/completions", json=body(start, False, 2)).raise_for_status()
+        assert any(len(store.states()) >= 3 for store in used), [store.counts for store in used]
         gave_way = gone()
         short.append(True)
         for store, (limit, _, largest) in limits.items():

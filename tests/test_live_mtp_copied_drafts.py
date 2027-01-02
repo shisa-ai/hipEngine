@@ -87,6 +87,7 @@ def test_qwen4exp_copies_keep_the_tokens_and_the_draft_layer(model, monkeypatch)
         pytest.skip(f"{model} is not here")
     from hipengine import LLM, SamplingParams
     from hipengine.generation.qwen4_exp_request_drafts import RequestDrafts
+    from hipengine.loading.qwen4_exp_mtp_gguf import discover_qwen4_exp_mtp_sidecar
     from hipengine.runtime.qwen4_exp_mtp import Qwen4ExpGGUFMTPDraftRunner as Draft
 
     read, follow, copied, late = Draft.read_checked_tokens, RequestDrafts.follow, [], []
@@ -121,7 +122,11 @@ def test_qwen4exp_copies_keep_the_tokens_and_the_draft_layer(model, monkeypatch)
 
     monkeypatch.setattr(RequestDrafts, "follow", followed)
     monkeypatch.setattr(RequestDrafts, "prepare", asked)
-    llm = LLM(str(model), max_sequence_length=4096, max_active_requests=1)
+    # DFlash2 can win automatic selection, but it has no MTP state to catch up.
+    head = discover_qwen4_exp_mtp_sidecar(model)
+    if head is None:
+        pytest.skip(f"requires an MTP head for {model}")
+    llm = LLM(str(model), draft_model=str(head), max_sequence_length=4096, max_active_requests=1)
     try:
         prompt = llm._get_text_generator().render_chat_prompt(
             [{"role": "user", "content": "Repeat this list word for word. Then explain in three sentences how a "
@@ -137,7 +142,9 @@ def test_qwen4exp_copies_keep_the_tokens_and_the_draft_layer(model, monkeypatch)
                     temperature=temperature, seed=3, max_tokens=256, ignore_eos=True, speculative_mtp=speculative))
                 answers.append(output.generated_token_ids)
                 # The layer reads the copies together, once it is asked to draft again.
-                assert not speculative or temperature or sum(copied) >= 64 and max(copied) > 8 and max(late) >= 64
+                if speculative and not temperature:
+                    assert sum(copied) >= 64 and max(copied) > 8, copied
+                    assert late and max(late) >= 64, late
             assert temperature or answers[0][:listed] == answers[1][:listed]
     finally:
         llm.close()
