@@ -46,7 +46,21 @@ tool call with a matching result, unknown IDs, delayed events and clean close.
 Record component placement, unsupported operations and any CPU fallback. A health
 check or successful text decode does not count as a replay.
 
-## Native hipEngine milestones
+### Find the bottleneck before replacing a component
+
+Run matched cases for text → text, audio → text, image → text, text → speech,
+audio → speech, audio plus video → speech and duplex with tools. Use a component
+harness if the server lacks a mode; label it separately from server results.
+Record unsupported cases rather than silently substituting another workload.
+
+For each unit, trace encoding, projected prefill, language decode, speech-token
+production, Token2Wav, transfers and queue waits on a common timeline. Count
+actual language steps separately from speech tokens and configured step limits.
+Report listening, speaking and tool-heavy intervals separately. Overlapping
+stages do not add up to wall time. Use the trace to identify what delays the
+next decision or audible sample, not Qwen text throughput to predict duplex speed.
+
+## hipEngine milestones and optional hybrid experiment
 
 Follow [Qwen runtime ownership](../reference/QWEN-GGUF-RUNTIME.md) and the
 [plugin boundaries](../ARCHITECTURE.md). Keep preprocessing and token semantics
@@ -63,22 +77,56 @@ No Torch dependency, filename routing or silent change of modality.
    runner. Keep rotary coordinates separate from `KVLiveSpans` cache positions.
    Compare one-shot and split prefill followed by text decode, including recurrent
    state. Reject mismatched lengths before committing state.
-3. **Perception.** Port MiniCPM-V 4.7 slicing, projection and position mapping,
+
+### Decision after projected-input replay
+
+If the reference meets the desktop targets below, keep it for the prototype.
+If language execution limits responsiveness, test a backbone swap before porting
+other networks. If an encoder or speech stage dominates, investigate that stage
+first. Keep text compatibility work independent of the desktop decision.
+
+For the swap, retain OpenBMB's encoders, scheduler, speech pipeline and tool
+protocol in an external harness. First prove it can bypass the original language
+model. Pass projected rows and positions into hipEngine and return logits and
+only the token-aligned hidden rows required by speech synthesis. Verify the
+layer, normalization, dtype, layout, buffer lifetime and cancellation boundary
+against captured reference data. Keep sampling and control decisions with one
+scheduler and attention and recurrent state with one resident session. A chat
+endpoint alone cannot carry this exchange.
+
+Start with explicit copies. Measure transfer and synchronization costs even on
+shared memory. Compare identical paced replays against the unmodified server,
+including interruption, tool correctness, speech quality and queue growth. Keep
+the hybrid only if it improves the limiting end-to-end metric without regressions.
+If the interface requires duplicating the scheduler or the copies erase the gain,
+retain offline fixtures and stop work on the live bridge.
+
+### Native components, ordered by measured impact
+
+- **Perception.** Port MiniCPM-V 4.7 slicing, projection and position mapping,
    then the MiniCPM Whisper encoder, pooling and streaming carry. Compare each
    boundary with reference tensors and test terminal error identification,
    speech-only questions and synchronized speech plus image. Test silence,
    partial final chunks, changed frames and reset between sessions.
-4. **Speech.** Trace the exact language hidden states and token alignment consumed
+- **Speech.** Trace the exact language hidden states and token alignment consumed
    by TTS. Replay captured inputs through speech-token generation and Token2Wav
    separately before connecting live decode. Verify voice initialization, chunk
    continuity, intelligibility, final flush and cancellation without stale audio.
-5. **Duplex serving.** Expose a session transport through `hipengine serve` and
+- **Duplex serving.** Expose a session transport through `hipengine serve` and
    replay the reference cases against it. The session owns attention cache,
    recurrent state, encoder carry, speech queues and pending call IDs. Bound
    queues and surface overload. Test concurrent clients, late results, disconnect
    during generation and context rollover against fresh replay. Never evict only
    attention rows while retaining incompatible recurrent state. Reset explicitly
    if safe continuation is impossible.
+
+The [SGLang-Omni cookbook](https://sgl-project.github.io/sglang-omni/cookbook/minicpm_o_5_5.html)
+disables radix caching because its cache cannot restore linear-attention state.
+This is not evidence of a hipEngine limitation. Test restoration by branching
+from a shared prefix, cancelling one branch and comparing the other's continuation
+with fresh replay. Include a failure between attention and recurrent-state restore;
+discard partial state. The same cookbook limits the published VL-only DSpark
+draft to simplex chat. Exclude it from duplex comparisons.
 
 ## Desktop prototype outside hipEngine
 
