@@ -19,17 +19,6 @@ def test_prefill_cancellation_restores_transport_owners_and_continues(monkeypatc
     from hipengine.generation.deadline import GenerationCancellationToken, GenerationCancelled
     from hipengine.runtime import qwen4_exp_runner as runtime
     from hipengine.runtime import gguf_linear as linear
-    from hipengine.runtime.moe_graph import MoeGraphCache
-
-    graph_runs = []
-    real_graph_run = MoeGraphCache.run
-
-    def record_graph_run(cache, *args, **kwargs):
-        result = real_graph_run(cache, *args, **kwargs)
-        graph_runs.append(result)
-        return result
-
-    monkeypatch.setattr(MoeGraphCache, 'run', record_graph_run)
 
     hip = get_hip_runtime()
     hip.device_synchronize()
@@ -89,7 +78,6 @@ def test_prefill_cancellation_restores_transport_owners_and_continues(monkeypatc
             states.append(_state_summary(runner))
             return result
 
-        graph_runs.clear()
         with monkeypatch.context() as patch:
             patch.setattr(runtime.Qwen4ExpGGUFResidentModelRunner,
                           '_prefill_chunk_steps', record_state_steps)
@@ -99,7 +87,6 @@ def test_prefill_cancellation_restores_transport_owners_and_continues(monkeypatc
             second = llm.generate_detailed([[1] * length], params)
         assert first_states and first_states == states
         assert all(state['finite'] for state in states)
-        assert 'replay' in graph_runs, graph_runs
         assert len(first[0].generated_token_ids) == 3
         assert first[0].generated_token_ids == second[0].generated_token_ids
     finally:

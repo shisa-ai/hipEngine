@@ -3,6 +3,7 @@ import os
 from contextlib import nullcontext
 import numpy as np
 import pytest
+from tests._qwen4_older_kernels import use_older_qwen4_kernels
 from tests.test_live_qwen4exp_staged_f32_interface import (
     MODEL, CONTEXT, _hip_available, _unwrap, _install_logit_capture,
 )
@@ -14,6 +15,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize('interface', ['direct', 'prefill_gate', 'vector_prerequisite', 'prepack_campaign', 'prepack_state_gate', 'profile_default'])
 @pytest.mark.parametrize('length', [73, 273, 517])
 def test_public_mmq_prepack_owner_ignores_ambient_and_restores(monkeypatch, length, interface):
+    use_older_qwen4_kernels(monkeypatch)
     from hipengine import LLM, SamplingParams
     from hipengine.runtime import qwen4_exp_runner as runtime
     from hipengine.runtime import gguf_linear as linear

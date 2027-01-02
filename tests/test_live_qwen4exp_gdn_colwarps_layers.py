@@ -1,6 +1,7 @@
 """Public generation forwards explicit GDN layer scopes to the recurrence leaf."""
 import numpy as np
 import pytest
+from tests._qwen4_older_kernels import use_older_qwen4_kernels
 from tests.test_live_qwen4exp_staged_f32_interface import (
     MODEL, CONTEXT, _hip_available, _unwrap, _install_logit_capture,
 )
@@ -12,6 +13,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize('interface', ['direct', 'profile_gap', 'layer2', 'restore', 'decode_sync', 'profile_default'])
 @pytest.mark.parametrize('length', [73, 273, 517])
 def test_public_gdn_layer_scope_overrides_ambient_and_restores(monkeypatch, length, interface):
+    use_older_qwen4_kernels(monkeypatch)
     from hipengine import LLM, SamplingParams
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import memory_stats

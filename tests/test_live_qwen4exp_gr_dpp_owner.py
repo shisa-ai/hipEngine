@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._qwen4_older_kernels import use_older_qwen4_kernels
+
 MODEL = Path('/models/gguf/unsloth-Qwen3.8-Flash-Next-UD-Q4_K_XL/UD-Q4_K_XL')
 WAVE = 'coltile2_branch4_rowbatch4_wave_scale_f32_exact'
 DPP = 'coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact'
@@ -35,6 +37,7 @@ pytestmark = pytest.mark.skipif(
 ])
 def test_public_gr_dpp_scope_route_logits_and_cleanup(
         monkeypatch, profile, width, length):
+    use_older_qwen4_kernels(monkeypatch)
     import numpy as np
 
     from hipengine import LLM, SamplingParams

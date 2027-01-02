@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._qwen4_older_kernels import use_older_qwen4_kernels
+
 MODEL = Path('/models/gguf/unsloth-Qwen3.8-Flash-Next-UD-Q4_K_XL/UD-Q4_K_XL')
 
 
@@ -33,6 +35,7 @@ pytestmark = pytest.mark.skipif(
 ])
 def test_generator_scalar_ordered_qsa_owner(
         monkeypatch, profile, length, override, v2, expected):
+    use_older_qwen4_kernels(monkeypatch)
     from hipengine import LLM
     from hipengine.generation import GenerationRequest
     from hipengine.core.hip import get_hip_runtime
@@ -111,6 +114,7 @@ def test_generator_scalar_ordered_qsa_owner(
 ])
 def test_public_batch_qsa_does_not_read_scalar_ordered_owner(
         monkeypatch, profile, width, enabled):
+    use_older_qwen4_kernels(monkeypatch)
     import numpy as np
 
     from hipengine import LLM, SamplingParams

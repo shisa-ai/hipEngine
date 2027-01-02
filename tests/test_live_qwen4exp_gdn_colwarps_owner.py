@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._qwen4_older_kernels import use_older_qwen4_kernels
+
 MODEL = Path('/models/gguf/unsloth-Qwen3.8-Flash-Next-UD-Q4_K_XL/UD-Q4_K_XL')
 
 
@@ -32,6 +34,7 @@ pytestmark = pytest.mark.skipif(
     ('strict', 73, True, 'direct_tiled16'),
 ])
 def test_public_columnwarp_admission_owner(monkeypatch, profile, length, override, expected):
+    use_older_qwen4_kernels(monkeypatch)
     from hipengine import LLM, SamplingParams
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import memory_stats

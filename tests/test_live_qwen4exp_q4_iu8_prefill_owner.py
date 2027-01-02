@@ -4,6 +4,7 @@ from unittest.mock import patch
 import os
 import numpy as np
 import pytest
+from tests._qwen4_older_kernels import use_older_qwen4_kernels
 from tests.test_live_qwen4exp_staged_f32_interface import (
     MODEL, CONTEXT, _hip_available, _unwrap, _install_logit_capture,
 )
@@ -15,6 +16,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize('interface', ['direct', 'profile_gap', 'ablation', 'decode_sync', 'candidate', 'candidate_scope', 'journey', 'declared', 'profile', 'layers', 'layers_gap', 'layers_candidate', 'layers_journey', 'layers_declared', 'layers_profile'])
 @pytest.mark.parametrize('length', [1, 17, 73])
 def test_public_plain_q4_prefill_owner(monkeypatch, length, interface):
+    use_older_qwen4_kernels(monkeypatch)
     from hipengine import LLM, SamplingParams
     from hipengine.runtime import qwen4_exp_runner as runtime
     from hipengine.core.hip import get_hip_runtime
@@ -144,7 +146,7 @@ def test_public_plain_q4_prefill_owner(monkeypatch, length, interface):
                 for runner in runners:
                     scopes.enter_context(runtime.routed_f16_enabled(runner, False))
                     scopes.enter_context(runtime.q4_exact_grouped_gate(runner, False))
-                    scopes.enter_context(runtime.production_moe_prefill_enabled(runner, False))
+                    scopes.enter_context(runtime.production_moe_prefill_enabled(runner, True))  # It groups the rows.
                 outputs, logits = [], []
                 for _ in range(2):
                     calls.clear()
