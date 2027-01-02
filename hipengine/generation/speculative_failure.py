@@ -29,6 +29,7 @@ is quiet before it retires anything. See ``docs/reference/EXECUTION-OWNERSHIP.md
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from enum import Enum
@@ -314,6 +315,8 @@ class CycleRecovery:
             if step is NextStep.PLAIN:
                 # A request that ends keeps its draft state: it may hold the only undo.
                 self._drop_drafts_of(rid, row)
+                # The answer stays right, only slower, so nobody would look for this.
+                warnings.warn(f"drafting failed, and the request goes on without drafts: {reason}", RuntimeWarning, stacklevel=2)
         return bool(failure.planned) and refusal is None
 
     def containment_evidence(

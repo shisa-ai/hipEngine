@@ -456,6 +456,7 @@ from hipengine.loading.qwen35_gguf_materialize import (
     GGUF_SELECTIVE_WEIGHT_ARENA_MAX_ALLOCATION_BYTES,
     LAYOUT_DENSE_BF16,
     LAYOUT_DENSE_F32,
+    LAYOUT_GGUF_Q8_0_T16,
     Qwen35GGUFDeviceWeight,
     Qwen35GGUFResidentWeights,
     gguf_decode_repack_enabled,
@@ -7801,20 +7802,30 @@ class Qwen35GGUFFullStackRunner:
             stream=stream,
             runtime=runtime,
         )
-        gguf_q8_0_t16_dual_gemv_decode_rowtile4_bf16_bf16_out(
-            scratch.norm.ptr,
-            layer.weight("attn_qkv").allocation("tiles").tensor.ptr,
-            layer.weight("attn_gate").allocation("tiles").tensor.ptr,
-            scratch.linear_qkv.ptr,
-            scratch.linear_z.ptr,
-            rows,
-            self.hidden_size,
-            self.linear_qkv_width,
-            cfg.ssm_inner_size,
-            threads=128,
-            stream=stream,
-            runtime=runtime,
-        )
+        qkv, gate = layer.weight("attn_qkv"), layer.weight("attn_gate")
+        if qkv.spec.layout == gate.spec.layout == LAYOUT_GGUF_Q8_0_T16:
+            gguf_q8_0_t16_dual_gemv_decode_rowtile4_bf16_bf16_out(
+                scratch.norm.ptr,
+                qkv.allocation("tiles").tensor.ptr,
+                gate.allocation("tiles").tensor.ptr,
+                scratch.linear_qkv.ptr,
+                scratch.linear_z.ptr,
+                rows,
+                self.hidden_size,
+                self.linear_qkv_width,
+                cfg.ssm_inner_size,
+                threads=128,
+                stream=stream,
+                runtime=runtime,
+            )
+        elif not launch_gguf_linear_pair(
+            qkv, gate, scratch.norm.ptr, scratch.linear_qkv.ptr, scratch.linear_z.ptr, rows, self.hidden_size,
+            self.linear_qkv_width, out_features_b=cfg.ssm_inner_size, stream=stream, runtime=runtime,
+        ):
+            for weight, output, features in (
+                (qkv, scratch.linear_qkv, self.linear_qkv_width), (gate, scratch.linear_z, cfg.ssm_inner_size)):
+                launch_gguf_linear(weight, scratch.norm.ptr, output.ptr, rows, self.hidden_size, features,
+                                   stream=stream, runtime=runtime)
         self._run_linear_attention_alpha_beta_rows(
             layer,
             scratch.norm.ptr,
@@ -7864,17 +7875,22 @@ class Qwen35GGUFFullStackRunner:
             runtime=runtime,
             **_gdn_library_kwargs(_runner_gdn_variant_library(self)),
         )
-        gguf_q8_0_t16_gemv_decode_rowtile4_f32_bf16_out(
-            scratch.recurrent_out.ptr,
-            layer.weight("ssm_out").allocation("tiles").tensor.ptr,
-            scratch.attn_out.ptr,
-            rows,
-            cfg.ssm_inner_size,
-            self.hidden_size,
-            threads=128,
-            stream=stream,
-            runtime=runtime,
-        )
+        ssm_out = layer.weight("ssm_out")
+        if ssm_out.spec.layout == LAYOUT_GGUF_Q8_0_T16:
+            gguf_q8_0_t16_gemv_decode_rowtile4_f32_bf16_out(
+                scratch.recurrent_out.ptr,
+                ssm_out.allocation("tiles").tensor.ptr,
+                scratch.attn_out.ptr,
+                rows,
+                cfg.ssm_inner_size,
+                self.hidden_size,
+                threads=128,
+                stream=stream,
+                runtime=runtime,
+            )
+        else:
+            launch_gguf_linear(ssm_out, scratch.recurrent_out.ptr, scratch.attn_out.ptr, rows, cfg.ssm_inner_size,
+                               self.hidden_size, activation_dtype=GGUF_ACTIVATION_F32, stream=stream, runtime=runtime)
         self._run_post_attention_ffn_rows(
             layer_id,
             hidden_ptr,
