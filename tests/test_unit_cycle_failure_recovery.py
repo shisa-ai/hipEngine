@@ -123,7 +123,8 @@ def test_a_second_failure_ends_drafting_but_not_the_request(
 ) -> None:
     cycle = Cycle(kind, monkeypatch)
     assert cycle.fail(first) and cycle.drafts_again
-    assert cycle.fail(second) and not cycle.drafts_again
+    with pytest.warns(RuntimeWarning, match=f"without drafts: RuntimeError:failed: {second}"):
+        assert cycle.fail(second) and not cycle.drafts_again
     assert cycle.row.mtp2_recoverable_failures == 2
 
 
